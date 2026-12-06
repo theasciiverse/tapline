@@ -4,8 +4,8 @@ This is the Asciiverse packaging of [tapline](https://github.com/unhappychoice/t
 by unhappychoice (Yuji Ueki), MIT (`LICENSE`): a rhythm game in the
 terminal that plays BMS and bmson charts with their keysounds and
 background music. Upstream is the `upstream` remote; this build is
-upstream's `main` at `d100b73` (2026-11-16), version 0.1.0. The
-`asciiverse` branch carries the changes below, one commit each. The code
+upstream's `main` at `a91d0d5` (2026-12-06), version 0.1.0, merged on
+2026-12-06. The `asciiverse` branch carries the changes below, one commit each. The code
 changes are written so they could go upstream as they are.
 
 ## Code
@@ -23,7 +23,8 @@ changes are written so they could go upstream as they are.
   `%LOCALAPPDATA%\tapline` (Windows). `TAPLINE_STATE_DIR` sets the folder,
   `TAPLINE_DATA_DIR` still sets the one for `results.json`. A
   `results.json` in upstream's folder (`$XDG_DATA_HOME/tapline`) is copied
-  over once. (`src/results.rs`)
+  over once. Upstream's `tests/results_data_path.rs` checks the state
+  folder in its place. (`src/results.rs`)
 - **Session logging** (`518c162`) with `log` and `env_logger`:
   `RUST_LOG=debug tapline 2>tapline.log`. Every terminal event as it is
   read, in the selector and in play (with the play clock); the chart
@@ -39,14 +40,9 @@ changes are written so they could go upstream as they are.
   reaches the line with its keysound, long notes held to their end;
   results are shown, not saved. Used for the catalog preview.
   (`src/cli.rs`, `src/runtime.rs`)
-- **Each frame drawn whole** (`f4c5f72`). The play screen drew on top of
-  the last frame in its off-screen model, so moving text left letters
-  behind: once PERFECT reached 100, the centred counters shifted and read
-  GGREAT, GGOOD and MMISS. The model is blanked before each frame; only
-  changed cells are still sent. (`src/runtime.rs`)
-- **Selector rows fit the screen** (`db3dbe4`). A row starts two columns in
-  but was cut at the full width, so a long one wrapped onto the next line;
-  it is now cut to fit. (`src/select.rs`)
+- Two draw fixes of ours are gone: upstream now clears the judgement
+  counters' row before drawing it, and cuts selector rows to fit the
+  screen, itself.
 
 ## Music
 
