@@ -1,5 +1,6 @@
 use crate::chart::{Chart, LnMode, Note};
 use crate::gauge::{Gauge, GaugeKind};
+use crate::interval_index::IntervalIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Judgment {
@@ -22,15 +23,32 @@ impl Judgment {
 
 pub struct FlashState {
     pub last_judgment: Option<Judgment>,
+    pub(crate) last_offset_ms: Option<f64>,
     pub last_lane_hit: Vec<f64>,
     pub last_judgment_at: f64,
     pub last_miss_at: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoteState {
+    /// Whether the note has been resolved by gameplay.
+    pub hit: bool,
+    /// When the player started holding the note, while the hold is active.
+    pub held_since: Option<f64>,
+}
+
+impl NoteState {
+    fn started(self) -> bool {
+        self.hit || self.held_since.is_some()
+    }
+}
+
 pub struct Game {
     pub(crate) volume: crate::audio::PlaybackVolume,
     pub(crate) scroll: crate::scroll::ScrollMap,
-    pub chart: Chart,
+    chart: Chart,
+    note_states: Vec<NoteState>,
+    exploded_mines: Vec<bool>,
     pub gauge: Gauge,
     pub completed: bool,
     pub bga_switch: crate::bga::SwitchPlayback,
@@ -42,13 +60,16 @@ pub struct Game {
     pub good: u32,
     pub miss: u32,
     pub flash: FlashState,
+    timing_count: u64,
+    timing_sum_ms: f64,
     next_miss: usize,
     miss_order: Vec<usize>,
     next_deadline: usize,
-    max_good: f64,
+    hit_indexes: Vec<IntervalIndex>,
     lane_notes: Vec<Vec<usize>>,
     lane_mines: Vec<Vec<usize>>,
     mine_index: crate::mine_visibility::MineIndex,
+    note_index: IntervalIndex,
     #[cfg(test)]
     mine_visits: usize,
     held_notes: Vec<usize>,
@@ -114,10 +135,35 @@ impl JudgmentWindows {
     }
 }
 
+/// The deadline by which a note's judgment must be resolved, following the
+/// chart's long note mode. `#LNMODE 1` holds resolve the instant their tail
+/// is reached; CN/HCN holds (and every tap) keep a rank-scaled miss window
+/// past their reference time.
+pub(crate) fn note_deadline_ms(chart: &Chart, note: &Note) -> f64 {
+    match note.end_ms {
+        Some(end) if chart.ln_mode == LnMode::Ln => end,
+        Some(end) => end + JudgmentWindows::for_scale(chart.judgment_scale(end)).miss_after,
+        None => {
+            note.time_ms + JudgmentWindows::for_scale(chart.judgment_scale(note.time_ms)).miss_after
+        }
+    }
+}
+
+/// The latest time any note or mine in the chart could still have a pending
+/// judgment, used to gate chart completion alongside audio and other event
+/// deadlines.
+pub(crate) fn judgment_deadline_ms(chart: &Chart) -> Option<f64> {
+    chart
+        .notes
+        .iter()
+        .map(|note| note_deadline_ms(chart, note))
+        .chain(chart.mines.iter().map(|mine| mine.time_ms + MINE_WINDOW))
+        .reduce(f64::max)
+}
+
 impl Game {
-    /// Notes and scroll/speed events must be time-sorted. Note timestamps, lanes,
-    /// order, and scroll events stay fixed during play. Mine timestamps, lanes, and
-    /// order must also stay fixed; mines need not arrive time-sorted.
+    /// Builds gameplay indexes for the chart. Notes and scroll/speed events
+    /// must be time-sorted. Mines may be in any order.
     pub fn new(chart: Chart) -> Self {
         let lane_count = chart.lane_count;
         let mut lane_notes = vec![Vec::new(); lane_count];
@@ -141,11 +187,10 @@ impl Game {
             note.time_ms + JudgmentWindows::for_scale(chart.judgment_scale(note.time_ms)).miss_after
         };
         miss_order.sort_by(|&a, &b| deadline(a).total_cmp(&deadline(b)).then(a.cmp(&b)));
-        let max_good = chart
-            .notes
+        let hit_indexes = lane_notes
             .iter()
-            .map(|note| JudgmentWindows::for_scale(chart.judgment_scale(note.time_ms)).good)
-            .fold(0.0, f64::max);
+            .map(|ids| IntervalIndex::new(ids.iter().map(|&i| hit_interval(&chart, i))))
+            .collect();
         let mut events = chart.notes.clone();
         events.extend(chart.invisible_notes.iter().map(|note| Note {
             time_ms: note.time_ms,
@@ -162,16 +207,21 @@ impl Game {
         });
         let scroll = crate::scroll::ScrollMap::new(&chart.scroll);
         let mine_index = crate::mine_visibility::MineIndex::new(&chart.mines, &scroll);
+        let note_index = IntervalIndex::new(chart.notes.iter().map(|note| {
+            let end = note.end_ms.unwrap_or(note.time_ms);
+            scroll.range(note.time_ms, end)
+        }));
         Self {
             scroll,
             mine_index,
+            note_index,
             volume: crate::audio::PlaybackVolume::new(&chart),
             gauge: Gauge::new(GaugeKind::Normal, &chart),
             completed: false,
             next_miss: 0,
             miss_order,
             next_deadline: 0,
-            max_good,
+            hit_indexes,
             lane_notes,
             lane_mines,
             #[cfg(test)]
@@ -184,6 +234,8 @@ impl Game {
             lane_keysounds,
             keysound_events: events.into_iter().peekable(),
             bga_switch: crate::bga::SwitchPlayback::new(&chart.bga_extensions),
+            note_states: vec![NoteState::default(); chart.notes.len()],
+            exploded_mines: vec![false; chart.mines.len()],
             chart,
             score: 0,
             combo: 0,
@@ -192,8 +244,11 @@ impl Game {
             great: 0,
             good: 0,
             miss: 0,
+            timing_count: 0,
+            timing_sum_ms: 0.0,
             flash: FlashState {
                 last_judgment: None,
+                last_offset_ms: None,
                 last_lane_hit: vec![-9999.0; lane_count],
                 last_judgment_at: -9999.0,
                 last_miss_at: None,
@@ -201,16 +256,56 @@ impl Game {
         }
     }
 
+    /// Returns the reusable chart data for this attempt.
+    /// To edit chart data, update a separate chart and construct a new game.
+    ///
+    /// ```compile_fail,E0596
+    /// use tapline::{chart::Chart, game::Game};
+    ///
+    /// let mut game = Game::new(Chart::default());
+    /// game.chart().notes.clear();
+    /// ```
+    ///
+    /// ```compile_fail,E0616
+    /// use tapline::{chart::Chart, game::Game};
+    ///
+    /// let mut game = Game::new(Chart::default());
+    /// game.chart.notes.clear();
+    /// ```
+    pub fn chart(&self) -> &Chart {
+        &self.chart
+    }
+
+    /// Returns the current attempt's note states in chart order.
+    pub fn note_states(&self) -> &[NoteState] {
+        &self.note_states
+    }
+
+    /// Returns the current state of the note at the given chart index.
+    pub fn note_state(&self, index: usize) -> NoteState {
+        self.note_states[index]
+    }
+
+    /// Returns whether the mine at the given chart index has detonated.
+    pub fn mine_exploded(&self, index: usize) -> bool {
+        self.exploded_mines[index]
+    }
+
     /// Finish only after the chart duration and all pending judgments have elapsed.
     pub fn advance_completion(&mut self, now_ms: f64) -> bool {
         self.check_misses(now_ms);
-        self.completed = now_ms >= self.chart.duration_ms
-            && self.next_miss == self.chart.notes.len()
-            && self.held_notes.is_empty();
+        self.completed = self.gameplay_ended(now_ms);
         self.completed
     }
 
+    pub(crate) fn gameplay_ended(&self, now_ms: f64) -> bool {
+        now_ms >= self.chart.duration_ms
+            && self.next_miss == self.chart.notes.len()
+            && self.held_notes.is_empty()
+    }
+
     /// Judge the nearest unhit note in the lane within the inclusive hit window.
+    /// In LN mode, skip holds whose tails have already passed.
     /// Equal timing distances prefer the earlier note in chart order.
     pub fn hit(&mut self, lane: usize, now_ms: f64) -> Option<u32> {
         if lane >= self.flash.last_lane_hit.len() {
@@ -220,34 +315,38 @@ impl Game {
         self.update_keysounds(now_ms);
         self.trigger_mines(lane, now_ms);
         let mut best: Option<(usize, f64)> = None;
-        for &i in self.hit_candidates(lane, now_ms) {
+        for i in self.hit_candidates(lane, now_ms) {
             let n = &self.chart.notes[i];
-            if n.hit || n.held_since.is_some() || n.lane != lane {
+            if self.note_states[i].started() || n.lane != lane {
                 continue;
             }
-            let dt = (n.time_ms - now_ms).abs();
+            if self.chart.ln_mode == LnMode::Ln && n.end_ms.is_some_and(|end| end < now_ms) {
+                continue;
+            }
+            let offset_ms = now_ms - n.time_ms;
+            let dt = offset_ms.abs();
             if dt > JudgmentWindows::for_scale(self.chart.judgment_scale(n.time_ms)).good {
                 continue;
             }
-            if best.is_none_or(|(_, b)| dt < b) {
-                best = Some((i, dt));
+            if best.is_none_or(|(_, b)| dt < b.abs()) {
+                best = Some((i, offset_ms));
             }
         }
         self.flash.last_lane_hit[lane] = now_ms;
-        if let Some((i, dt)) = best {
+        if let Some((i, offset_ms)) = best {
             let keysound = self.chart.notes[i].keysound;
             let is_ln = self.chart.notes[i].end_ms.is_some();
             let j =
                 JudgmentWindows::for_scale(self.chart.judgment_scale(self.chart.notes[i].time_ms))
-                    .judge(dt);
+                    .judge(offset_ms.abs());
             if is_ln {
-                self.chart.notes[i].held_since = Some(now_ms);
+                self.note_states[i].held_since = Some(now_ms);
                 self.held_notes.push(i);
                 self.held_notes.sort_unstable();
             } else {
-                self.chart.notes[i].hit = true;
+                self.mark_hit(i);
             }
-            self.apply(j, now_ms);
+            self.apply(j, now_ms, Some(offset_ms));
             return keysound;
         }
         self.lane_keysounds[lane]
@@ -271,16 +370,16 @@ impl Game {
             {
                 self.mine_visits += 1;
             }
-            let mine = &mut self.chart.mines[i];
-            if !mine.exploded && (mine.time_ms - now_ms).abs() <= MINE_WINDOW {
-                mine.exploded = true;
+            let mine = &self.chart.mines[i];
+            if !self.exploded_mines[i] && (mine.time_ms - now_ms).abs() <= MINE_WINDOW {
+                self.exploded_mines[i] = true;
                 self.gauge.apply_mine(mine.damage);
                 self.combo = 0;
             }
         }
     }
 
-    /// Release the long note currently held on `lane` using the chart mode.
+    /// Release every long note currently held on `lane` using the chart mode.
     /// No-op if the lane isn't holding anything.
     pub fn release(&mut self, lane: usize, now_ms: f64) {
         if self
@@ -293,30 +392,31 @@ impl Game {
         if lane >= self.flash.last_lane_hit.len() {
             return;
         }
-        let Some(position) = self
-            .held_notes
-            .iter()
-            .position(|&i| self.chart.notes[i].lane == lane)
-        else {
-            return;
-        };
-        let i = self.held_notes.remove(position);
+        let mut held_notes = std::mem::take(&mut self.held_notes);
+        held_notes.retain(|&i| {
+            if self.chart.notes[i].lane != lane {
+                return true;
+            }
+            self.release_note(i, now_ms);
+            false
+        });
+        self.held_notes = held_notes;
+    }
+
+    fn release_note(&mut self, i: usize, now_ms: f64) {
         let Some(end_ms) = self.chart.notes[i].end_ms else {
             return;
         };
-        let dt = (end_ms - now_ms).abs();
-        let j = if self.chart.ln_mode == LnMode::Ln {
-            if now_ms >= end_ms {
-                Judgment::Perfect
-            } else {
-                Judgment::Miss
-            }
+        let offset_ms = (self.chart.ln_mode != LnMode::Ln).then_some(now_ms - end_ms);
+        let j = if let Some(offset_ms) = offset_ms {
+            JudgmentWindows::for_scale(self.chart.judgment_scale(end_ms)).judge(offset_ms.abs())
+        } else if now_ms >= end_ms {
+            Judgment::Perfect
         } else {
-            JudgmentWindows::for_scale(self.chart.judgment_scale(end_ms)).judge(dt)
+            Judgment::Miss
         };
-        self.chart.notes[i].hit = true;
-        self.chart.notes[i].held_since = None;
-        self.apply(j, now_ms);
+        self.mark_hit(i);
+        self.apply(j, now_ms, offset_ms);
     }
 
     /// Advance pending starts once, then judge tails only for currently held LNs.
@@ -334,16 +434,15 @@ impl Game {
                 self.miss_visits += 1;
             }
             self.next_deadline += 1;
-            if !note.hit && note.held_since.is_none() {
-                self.chart.notes[i].hit = true;
-                self.apply(Judgment::Miss, now_ms);
+            if !self.note_states[i].started() {
+                self.mark_hit(i);
+                self.apply(Judgment::Miss, now_ms, None);
             }
         }
         while self
-            .chart
-            .notes
+            .note_states
             .get(self.next_miss)
-            .is_some_and(|note| note.hit || note.held_since.is_some())
+            .is_some_and(|state| state.started())
         {
             self.next_miss += 1;
         }
@@ -354,70 +453,85 @@ impl Game {
                 self.miss_visits += 1;
             }
             let i = self.held_notes[position];
-            if self.chart.notes[i].end_ms.is_some_and(|end| {
+            let resolved = self.chart.notes[i].end_ms.is_some() && {
+                let deadline = note_deadline_ms(&self.chart, &self.chart.notes[i]);
                 if self.chart.ln_mode == LnMode::Ln {
-                    end <= now_ms
+                    deadline <= now_ms
                 } else {
-                    end + JudgmentWindows::for_scale(self.chart.judgment_scale(end)).miss_after
-                        < now_ms
+                    deadline < now_ms
                 }
-            }) {
+            };
+            if resolved {
                 self.held_notes.remove(position);
-                self.chart.notes[i].hit = true;
-                self.chart.notes[i].held_since = None;
-                self.apply(Judgment::Perfect, now_ms);
+                self.mark_hit(i);
+                self.apply(Judgment::Perfect, now_ms, None);
             } else {
                 position += 1;
             }
         }
     }
 
-    /// Select lane-local note indexes within the inclusive good judgment window.
-    fn hit_candidates(&self, lane: usize, now_ms: f64) -> &[usize] {
-        let good = self.max_good;
-        let ids = &self.lane_notes[lane];
-        let start = ids.partition_point(|&i| self.chart.notes[i].time_ms < now_ms - good);
-        let end = ids.partition_point(|&i| self.chart.notes[i].time_ms <= now_ms + good);
-        &ids[start..end]
+    fn mark_hit(&mut self, index: usize) {
+        self.note_states[index] = NoteState {
+            hit: true,
+            held_since: None,
+        };
+        self.note_index.remove(index);
+    }
+
+    /// Select lane-local candidates in chart order.
+    fn hit_candidates(
+        &self,
+        lane: usize,
+        now_ms: f64,
+    ) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.hit_indexes[lane]
+            .matching(|min, max| min <= now_ms && now_ms <= max)
+            .into_iter()
+            .map(move |index| self.lane_notes[lane][index])
     }
 
     /// Select unexpired mines inside the current scroll-distance window.
     pub fn visible_mines(&self, now_ms: f64, approach_ms: f64) -> Vec<&crate::chart::Mine> {
-        self.mine_index.visible(
-            &self.chart.mines,
-            &self.scroll.frame(&self.chart, now_ms),
-            now_ms,
-            approach_ms,
-        )
+        self.mine_index
+            .visible(&self.scroll.frame(&self.chart, now_ms), now_ms, approach_ms)
+            .into_iter()
+            .filter(|&i| !self.mine_exploded(i))
+            .map(|i| &self.chart.mines[i])
+            .collect()
     }
 
-    /// Charts must keep their notes in ascending time order throughout play.
-    /// Include pending starts since the last miss check and older held LNs.
-    /// Scroll effects can bring any future note into view regardless of its timestamp.
-    pub fn visible_notes(&self, now_ms: f64, approach_ms: f64) -> impl Iterator<Item = &Note> {
-        let end = if self.chart.scroll.is_empty() && self.chart.speed.is_empty() {
-            self.chart
-                .notes
-                .partition_point(|n| n.time_ms <= now_ms + approach_ms)
-        } else {
-            self.chart.notes.len()
-        };
-        let start = self.next_miss.min(end);
-        self.held_notes
-            .iter()
-            .copied()
-            .filter(move |&i| i < start)
-            .chain(start..end)
+    /// Select notes whose scroll spans overlap the playfield, including held tails.
+    pub fn visible_notes(
+        &self,
+        now_ms: f64,
+        approach_ms: f64,
+    ) -> impl Iterator<Item = (&Note, NoteState)> {
+        let frame = self.scroll.frame(&self.chart, now_ms);
+        self.note_index
+            .matching(|min, max| {
+                let (a, b) = (frame.transform(min), frame.transform(max));
+                !(a > approach_ms && b > approach_ms || a < -60.0 && b < -60.0)
+            })
+            .into_iter()
             .map(|i| {
                 #[cfg(test)]
                 self.render_visits.set(self.render_visits.get() + 1);
-                &self.chart.notes[i]
+                (&self.chart.notes[i], self.note_states[i])
             })
-            .filter(|note| !note.hit)
+    }
+
+    pub(crate) fn average_offset_ms(&self) -> Option<f64> {
+        (self.timing_count > 0).then(|| self.timing_sum_ms / self.timing_count as f64)
     }
 
     /// Record the judgment, updating score, combo, and visual feedback.
-    fn apply(&mut self, j: Judgment, now_ms: f64) {
+    fn apply(&mut self, j: Judgment, now_ms: f64, offset_ms: Option<f64>) {
+        if let Some(offset_ms) = offset_ms {
+            self.timing_count += 1;
+            self.timing_sum_ms += offset_ms;
+        }
+        self.flash.last_offset_ms = offset_ms;
         self.gauge.apply(j);
         match j {
             Judgment::Perfect => self.perfect += 1,
@@ -448,10 +562,19 @@ impl Game {
     }
 }
 
+fn hit_interval(chart: &Chart, index: usize) -> (f64, f64) {
+    let time = chart.notes[index].time_ms;
+    // Round outward so the index includes boundaries accepted by the distance check.
+    let good = JudgmentWindows::for_scale(chart.judgment_scale(time))
+        .good
+        .next_up();
+    ((time - good).next_down(), (time + good).next_up())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chart::{keys_for, Chart, Note};
+    use crate::chart::{keys_for, Chart, InvisibleNote, Lane, Modifier, Note};
 
     fn chart_with(notes: Vec<Note>, lane_count: usize) -> Chart {
         Chart {
@@ -469,10 +592,8 @@ mod tests {
         Note {
             time_ms,
             lane,
-            hit: false,
             keysound: Some(1),
             end_ms: None,
-            held_since: None,
         }
     }
 
@@ -524,8 +645,8 @@ mod tests {
                             if long {
                                 game.hit(0, 1000.0);
                                 game.release(0, 2000.0 + sign * offset);
-                                assert!(game.chart.notes[0].hit);
-                                assert!(game.chart.notes[0].held_since.is_none());
+                                assert!(game.note_state(0).hit);
+                                assert!(game.note_state(0).held_since.is_none());
                             } else {
                                 game.hit(0, 1000.0 + sign * offset);
                             }
@@ -565,10 +686,10 @@ mod tests {
                     1000.0
                 };
                 game.check_misses(time + delay);
-                assert!(!game.chart.notes[0].hit);
+                assert!(!game.note_state(0).hit);
                 game.check_misses(time + delay + 0.5);
-                assert!(game.chart.notes[0].hit);
-                assert!(game.chart.notes[0].held_since.is_none());
+                assert!(game.note_state(0).hit);
+                assert!(game.note_state(0).held_since.is_none());
                 assert_eq!(
                     game.flash.last_judgment,
                     Some(if held {
@@ -592,13 +713,42 @@ mod tests {
     }
 
     #[test]
+    fn lane_modifiers_move_hit_and_empty_press_keysounds() {
+        for modifier in [Modifier::Mirror, Modifier::Random] {
+            let lanes = Lane::ordinary(4);
+            let seed = 42;
+            let (original, moved) = Lane::permutation(&lanes, modifier, seed)
+                .into_iter()
+                .enumerate()
+                .find(|&(original, moved)| original != moved)
+                .expect("modifier should move at least one lane");
+            let mut chart = chart_with(vec![note(1000.0, original)], 4);
+            chart.invisible_notes.push(InvisibleNote {
+                time_ms: 500.0,
+                lane: original,
+                keysound: 2,
+            });
+            chart.apply_modifier(modifier, seed);
+            assert_eq!(chart.keys, keys_for(4));
+
+            let mut game = Game::new(chart);
+            assert_eq!(game.hit(original, 0.0), None);
+            assert_eq!(game.hit(moved, 0.0), Some(2));
+            // An early judged hit uses the note's sound before its assignment takes effect.
+            assert_eq!(game.hit(moved, 980.0), Some(1));
+            assert_eq!(game.perfect, 1);
+            assert_eq!(game.hit(moved, 1200.0), Some(1));
+        }
+    }
+
+    #[test]
     fn rank_windows_preserve_passed_keysounds_on_empty_presses() {
         for (rank, offset, judged) in [(0, 100.0, false), (4, 180.0, true)] {
             let mut chart = chart_with(vec![note(1000.0, 0), sound_note(2000.0, 0, Some(2))], 4);
             chart.rank = Some(rank);
             let mut game = Game::new(chart);
             assert_eq!(game.hit(0, 2000.0 + offset), Some(2));
-            assert_eq!(game.chart.notes[1].hit, judged);
+            assert_eq!(game.note_state(1).hit, judged);
             assert_eq!(game.good, u32::from(judged));
             game.check_misses(2500.0);
             assert_eq!(game.miss, if judged { 1 } else { 2 });
@@ -624,7 +774,7 @@ mod tests {
         assert_eq!(g.accuracy(), 100.0);
         assert_eq!(g.gauge.value(), 20.0);
         assert_eq!(g.flash.last_judgment, None);
-        assert!(g.chart.notes.iter().all(|n| !n.hit));
+        assert!(g.note_states().iter().all(|n| !n.hit));
     }
 
     #[test]
@@ -640,7 +790,7 @@ mod tests {
         g.check_misses(2000.0);
         assert_eq!(g.hit(0, 2145.0), Some(2));
         assert_eq!(g.miss, 1);
-        assert!(!g.chart.notes[1].hit);
+        assert!(!g.note_state(1).hit);
         g.check_misses(3200.0);
         assert_eq!(g.hit(0, 4000.0), Some(3));
         assert_eq!(g.miss, 3);
@@ -689,7 +839,7 @@ mod tests {
         assert_eq!(g.hit(0, 1900.0), Some(2));
         g.check_misses(2100.0);
         assert_eq!(g.hit(0, 2500.0), Some(2));
-        assert!(g.chart.notes[1].held_since.is_some());
+        assert!(g.note_state(1).held_since.is_some());
         assert_eq!(g.good, 1);
     }
 
@@ -735,7 +885,7 @@ mod tests {
             let candidates = g.hit_candidates(1, 205_000.0).len();
             let visible: Vec<_> = g
                 .visible_notes(205_000.0, 1000.0)
-                .map(|n| (n.time_ms, n.lane))
+                .map(|(note, _)| (note.time_ms, note.lane))
                 .collect();
             assert_eq!(visible, vec![(200_000.0, 0), (205_000.0, 1)]);
             g.hit(1, 205_000.0);
@@ -745,6 +895,82 @@ mod tests {
         for rank in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
             assert_eq!(work(0, rank), (1, 2, 1));
             assert_eq!(work(100_000, rank), (1, 2, 1));
+        }
+    }
+
+    #[test]
+    fn one_wide_window_does_not_force_scans_of_distant_or_judged_taps() {
+        const NOW: f64 = 600_000.0;
+        for extra in [0, 10_000] {
+            let mut notes = vec![note(0.0, 0)];
+            let past = (1..=extra).map(|i| i as f64 * 50.0);
+            notes.extend(past.clone().map(|time| note(time, 0)));
+            notes.extend([ln(550_000.0, NOW + 500.0, 1), note(NOW, 0)]);
+            notes.extend((0..extra).map(|i| note(NOW + 5000.0 + i as f64 * 50.0, 0)));
+            let mut chart = chart_with(notes, 4);
+            chart.def_exrank = Some(1_000_000.0);
+            chart.exrank_events.push(crate::chart::ExRankEvent {
+                time_ms: 1.0,
+                percent: 100.0,
+            });
+            let mut game = Game::new(chart);
+            for time in past {
+                game.hit(0, time);
+            }
+            game.hit(1, 550_000.0);
+            game.check_misses(NOW);
+            assert_eq!(game.next_miss, 0);
+            assert_eq!(game.perfect, extra + 1);
+
+            let hit_index = &game.hit_indexes[0];
+            hit_index.visits.set(0);
+            assert_eq!(
+                game.hit_candidates(0, NOW).collect::<Vec<_>>(),
+                [0, extra as usize + 2]
+            );
+            assert!(
+                hit_index.visits.get()
+                    <= 1 + 4 * (2 * extra + 2).next_power_of_two().ilog2() as usize
+            );
+
+            let visible: Vec<_> = game
+                .visible_notes(NOW, 1000.0)
+                .map(|(note, state)| (note.time_ms, state.held_since.is_some()))
+                .collect();
+            assert_eq!(visible, [(550_000.0, true), (NOW, false)]);
+            assert_eq!(game.render_visits.get(), 2);
+            assert!(
+                game.note_index.visits.get()
+                    <= 1 + 4 * (2 * extra + 3).next_power_of_two().ilog2() as usize
+            );
+            game.hit(0, NOW);
+            assert_eq!(game.perfect, extra + 2);
+            assert!(!game.note_state(0).hit);
+        }
+    }
+
+    #[test]
+    fn distant_notes_and_spans_only_add_logarithmic_visits_with_a_speed_event() {
+        for extra in [0usize, 100, 10_000] {
+            let mut notes = vec![note(100.0, 0), ln(200.0, 300.0, 1)];
+            notes.extend((0..extra).map(|i| {
+                let time = 300_000.0 + i as f64 * 100.0;
+                if i % 2 == 0 {
+                    note(time, 0)
+                } else {
+                    ln(time, time + 50.0, 1)
+                }
+            }));
+            let mut chart = chart_with(notes, 4);
+            chart.speed.push(crate::chart::ScrollEvent {
+                time_ms: 0.0,
+                multiplier: 1.0,
+            });
+            let game = Game::new(chart);
+            assert_eq!(game.visible_notes(0.0, 1000.0).count(), 2);
+            assert_eq!(game.render_visits.get(), 2);
+            let index = &game.note_index;
+            assert!(index.visits.get() <= 1 + 2 * (extra + 2).next_power_of_two().ilog2() as usize);
         }
     }
 
@@ -792,10 +1018,10 @@ mod tests {
             vec![note(860.0, 0), note(1000.0, 1), note(1140.0, 0)],
             4,
         ));
-        assert_eq!(g.hit_candidates(0, 1000.0), &[0, 2]);
+        assert_eq!(g.hit_candidates(0, 1000.0).collect::<Vec<_>>(), [0, 2]);
         g.hit(0, 1000.0);
-        assert!(g.chart.notes[0].hit);
-        assert!(!g.chart.notes[2].hit);
+        assert!(g.note_state(0).hit);
+        assert!(!g.note_state(2).hit);
         g.hit(0, 1000.0);
         assert_eq!(g.good, 2);
     }
@@ -890,15 +1116,15 @@ mod tests {
         let mut g = Game::new(chart_with(vec![note(1000.0, 1)], 4));
         assert!(g.hit(0, 1000.0).is_none());
         assert_eq!(g.perfect, 0);
-        assert!(!g.chart.notes[0].hit);
+        assert!(!g.note_state(0).hit);
     }
 
     #[test]
     fn hit_picks_the_closest_pending_note_in_the_lane() {
         let mut g = Game::new(chart_with(vec![note(1000.0, 0), note(1100.0, 0)], 4));
         g.hit(0, 1090.0);
-        assert!(g.chart.notes[1].hit);
-        assert!(!g.chart.notes[0].hit);
+        assert!(g.note_state(1).hit);
+        assert!(!g.note_state(0).hit);
     }
 
     #[test]
@@ -922,8 +1148,8 @@ mod tests {
         let mut g = Game::new(chart_with(vec![note(1000.0, 0), note(2000.0, 0)], 4));
         g.check_misses(1000.0 + MISS_AFTER + 1.0);
         assert_eq!(g.miss, 1);
-        assert!(g.chart.notes[0].hit);
-        assert!(!g.chart.notes[1].hit);
+        assert!(g.note_state(0).hit);
+        assert!(!g.note_state(1).hit);
     }
 
     #[test]
@@ -981,7 +1207,6 @@ mod tests {
             lane,
             end_ms: Some(end_ms),
             keysound: Some(1),
-            ..Default::default()
         }
     }
 
@@ -1004,7 +1229,6 @@ mod tests {
             time_ms,
             lane,
             damage: 2,
-            exploded: false,
         }
     }
 
@@ -1021,7 +1245,9 @@ mod tests {
         ));
         g.hit(0, 1000.0);
         assert_eq!(
-            g.chart.mines.iter().map(|m| m.exploded).collect::<Vec<_>>(),
+            (0..g.chart().mines.len())
+                .map(|i| g.mine_exploded(i))
+                .collect::<Vec<_>>(),
             vec![false, true, true, false]
         );
         assert_eq!(g.mine_visits, 2);
@@ -1036,7 +1262,7 @@ mod tests {
         let mut g = Game::new(chart);
         g.combo = 5;
         g.hit(0, 1000.0);
-        assert!(g.chart.mines.iter().all(|m| m.exploded));
+        assert!((0..g.chart().mines.len()).all(|i| g.mine_exploded(i)));
         assert_eq!(g.gauge.value(), 18.0);
         assert_eq!(g.combo, 1, "mines reset combo before the note judgment");
         assert_eq!(g.score, 301);
@@ -1071,7 +1297,12 @@ mod tests {
             g.hit(4, 1000.0);
             assert_eq!(g.mine_visits, 4, "invalid lanes visit no candidates");
             assert_eq!(g.gauge.value(), 18.0);
-            assert_eq!(g.chart.mines.iter().filter(|m| m.exploded).count(), 2);
+            assert_eq!(
+                (0..g.chart().mines.len())
+                    .filter(|&i| g.mine_exploded(i))
+                    .count(),
+                2
+            );
         });
     }
 
@@ -1081,12 +1312,11 @@ mod tests {
             time_ms: 1000.0,
             lane: 0,
             damage: 40,
-            exploded: false,
         }];
         let mut g = Game::new(chart_with_mines(mines, 4));
         g.hit(0, 1000.0);
         assert_eq!(g.miss, 0);
-        assert!(g.chart.mines[0].exploded);
+        assert!(g.mine_exploded(0));
         assert_eq!(g.gauge.value(), 0.0);
         assert_eq!(g.flash.last_miss_at, None);
         assert_eq!(g.combo, 0);
@@ -1098,12 +1328,11 @@ mod tests {
             time_ms: 1000.0,
             lane: 0,
             damage: 40,
-            exploded: false,
         }];
         let mut g = Game::new(chart_with_mines(mines, 4));
         g.hit(0, 1000.0 + MINE_WINDOW + 10.0);
         assert_eq!(g.miss, 0);
-        assert!(!g.chart.mines[0].exploded);
+        assert!(!g.mine_exploded(0));
     }
 
     #[test]
@@ -1112,12 +1341,11 @@ mod tests {
             time_ms: 1000.0,
             lane: 0,
             damage: 40,
-            exploded: false,
         }];
         let mut g = Game::new(chart_with_mines(mines, 4));
         g.hit(1, 1000.0);
         assert_eq!(g.miss, 0);
-        assert!(!g.chart.mines[0].exploded);
+        assert!(!g.mine_exploded(0));
     }
 
     #[test]
@@ -1126,7 +1354,6 @@ mod tests {
             time_ms: 1000.0,
             lane: 0,
             damage: 40,
-            exploded: false,
         }];
         let mut g = Game::new(chart_with_mines(mines, 4));
         g.hit(0, 1000.0);
@@ -1136,12 +1363,60 @@ mod tests {
     }
 
     #[test]
+    fn equal_early_and_late_taps_keep_their_sign_and_cancel_in_the_average() {
+        let mut game = Game::new(chart_with(vec![note(1000.0, 0), note(2000.0, 0)], 4));
+        for (now, offset) in [(980.0, -20.0), (2020.0, 20.0)] {
+            game.hit(0, now);
+            assert_eq!(game.flash.last_judgment, Some(Judgment::Perfect));
+            assert_eq!(game.flash.last_offset_ms, Some(offset));
+        }
+        assert_eq!(game.average_offset_ms(), Some(0.0));
+    }
+
+    #[test]
+    fn only_timing_judged_releases_contribute_to_the_press_average() {
+        for mode in [LnMode::Ln, LnMode::Cn, LnMode::Hcn] {
+            let mut chart = chart_with(vec![ln(1000.0, 2000.0, 0)], 4);
+            chart.ln_mode = mode;
+            let mut game = Game::new(chart);
+            game.hit(0, 990.0);
+            assert_eq!(game.flash.last_offset_ms, Some(-10.0));
+            game.release(0, 2030.0);
+
+            let timed = mode != LnMode::Ln;
+            assert_eq!(game.flash.last_offset_ms, timed.then_some(30.0));
+            assert_eq!(
+                game.average_offset_ms(),
+                Some(if timed { 10.0 } else { -10.0 })
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_releases_and_misses_clear_timing_feedback_without_counting() {
+        let mut chart = chart_with(vec![ln(1000.0, 2000.0, 0), note(3000.0, 0)], 4);
+        chart.ln_mode = LnMode::Cn;
+        let mut game = Game::new(chart);
+        assert_eq!(game.average_offset_ms(), None);
+        game.hit(0, 1010.0);
+        game.check_misses(2200.0);
+        assert_eq!(game.flash.last_judgment, Some(Judgment::Perfect));
+        assert_eq!(game.flash.last_offset_ms, None);
+        game.check_misses(3200.0);
+        assert_eq!(game.flash.last_judgment, Some(Judgment::Miss));
+        assert_eq!(game.flash.last_offset_ms, None);
+        assert_eq!(game.visible_notes(3000.0, 100.0).count(), 0);
+        assert_eq!(game.render_visits.get(), 0);
+        assert_eq!(game.average_offset_ms(), Some(10.0));
+    }
+
+    #[test]
     fn ln_start_press_marks_it_held_but_not_hit() {
         let mut g = Game::new(chart_with(vec![ln(1000.0, 2000.0, 0)], 4));
         g.hit(0, 1000.0);
         assert_eq!(g.perfect, 1, "start still scores like a tap");
-        assert!(!g.chart.notes[0].hit, "hit stays false until release");
-        assert!(g.chart.notes[0].held_since.is_some());
+        assert!(!g.note_state(0).hit, "hit stays false until release");
+        assert!(g.note_state(0).held_since.is_some());
     }
 
     #[test]
@@ -1150,8 +1425,34 @@ mod tests {
         g.hit(0, 1000.0);
         g.release(0, 2000.0);
         assert_eq!(g.perfect, 2, "start + release both perfect");
-        assert!(g.chart.notes[0].hit);
-        assert!(g.chart.notes[0].held_since.is_none());
+        assert!(g.note_state(0).hit);
+        assert!(g.note_state(0).held_since.is_none());
+    }
+
+    #[test]
+    fn release_judges_each_tail_by_its_end_time_and_leaves_other_lanes_held() {
+        for (mode, perfect, miss) in [(LnMode::Ln, 3, 2), (LnMode::Cn, 4, 1), (LnMode::Hcn, 4, 1)] {
+            let mut chart = chart_with(
+                vec![
+                    ln(1000.0, 2000.0, 0),
+                    ln(1500.0, 2500.0, 0),
+                    ln(1500.0, 2000.0, 1),
+                ],
+                4,
+            );
+            chart.ln_mode = mode;
+            let mut game = Game::new(chart);
+            game.hit(0, 1000.0);
+            game.hit(0, 1500.0);
+            game.hit(1, 1500.0);
+
+            game.release(0, 1990.0);
+
+            assert_eq!((game.perfect, game.miss), (perfect, miss), "{mode:?}");
+            assert_eq!(game.note_state(2).held_since, Some(1500.0));
+            game.check_misses(3000.0);
+            assert_eq!((game.perfect, game.miss), (perfect + 1, miss), "{mode:?}");
+        }
     }
 
     #[test]
@@ -1181,7 +1482,7 @@ mod tests {
         g.hit(0, 1000.0);
         g.check_misses(2000.0 + MISS_AFTER + 1.0);
         assert_eq!(g.perfect, 2, "auto-release keeps the perfect tier");
-        assert!(g.chart.notes[0].hit);
+        assert!(g.note_state(0).hit);
     }
 
     #[test]
@@ -1189,7 +1490,7 @@ mod tests {
         let mut g = Game::new(chart_with(vec![ln(1000.0, 2000.0, 0)], 4));
         g.check_misses(1000.0 + MISS_AFTER + 1.0);
         assert_eq!(g.miss, 1);
-        assert!(g.chart.notes[0].hit);
+        assert!(g.note_state(0).hit);
     }
 
     #[test]
@@ -1206,6 +1507,6 @@ mod tests {
         g.hit(1, 1000.0);
         assert_eq!(g.perfect, 2);
         assert_eq!(g.combo, 2);
-        assert!(g.chart.notes.iter().all(|n| n.hit));
+        assert!(g.note_states().iter().all(|n| n.hit));
     }
 }

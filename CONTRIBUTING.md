@@ -40,6 +40,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+Run `cargo fmt --all` to apply the formatting configured in `rustfmt.toml`.
+
 `RUSTFLAGS=-D warnings` is set in CI, so compiler warnings fail the build
 too. Coverage is measured with `cargo llvm-cov` but isn't required to pass
 locally before opening a pull request.
@@ -53,3 +55,13 @@ locally before opening a pull request.
   `feat:`, `docs:`, `refactor:`, ...), matching the existing commit history.
 - Make sure `cargo fmt`, `cargo clippy`, and `cargo test` pass before
   submitting.
+
+## Building the documentation
+
+Install [mdBook 0.5.4](https://github.com/rust-lang/mdBook/releases/tag/v0.5.4)
+and run `mdbook build` from the repository root. The generated site is in
+`target/book`.
+
+For the first deployment, select **GitHub Actions** as the source in the
+repository's **Settings → Pages**, then run the **Documentation** workflow on
+`main`. Later documentation changes on `main` deploy automatically.

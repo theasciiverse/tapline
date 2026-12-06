@@ -1,7 +1,9 @@
+use crate::bga::{ChartImages, Presentation};
 use crate::chart::VolumeTarget;
+use crate::render::{AudioMode, ResultDestination};
 use crate::screen::Screen;
 use crate::{audio, chart, cli::Args, game, render};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute, queue, terminal,
@@ -10,9 +12,17 @@ use std::collections::HashSet;
 use std::io::Stdout;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResultAction {
+    Retry,
+    Dismiss,
+}
+
 pub struct PlayOptions {
+    pub scroll_speed: f64,
     pub countdown_ms: f64,
     pub synth_mode: bool,
+    pub no_audio: bool,
     pub auto_ks: bool,
     pub audio_lead_ms: f64,
     pub autoplay: bool,
@@ -21,44 +31,174 @@ pub struct PlayOptions {
 impl PlayOptions {
     pub fn from_args(args: &Args) -> Self {
         Self {
+            scroll_speed: args.scroll_speed,
             countdown_ms: args.countdown_ms,
             synth_mode: args.synth,
+            no_audio: args.no_audio,
             auto_ks: args.auto_ks,
             audio_lead_ms: args.audio_lead_ms,
             autoplay: args.autoplay,
         }
+    }
+
+    /// Builds options whose `no_audio` matches the mute setting the audio
+    /// bank was actually loaded with, ignoring `args.no_audio` if it
+    /// disagrees. This keeps the countdown badge and the scheduled audio it
+    /// describes in sync for callers that prepare a `ChartAudio` separately
+    /// from the `Args` passed to playback.
+    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Result<Self> {
+        let lead_in_ms = audio.chart().lead_in_ms;
+        ensure!(
+            args.countdown_ms.is_finite() && args.countdown_ms >= 0.0,
+            "Playback countdown must be finite and non-negative"
+        );
+        ensure!(
+            args.countdown_ms == lead_in_ms,
+            "Playback countdown ({} ms) must match the chart lead-in ({} ms)",
+            args.countdown_ms,
+            lead_in_ms
+        );
+        Ok(Self {
+            no_audio: audio.muted(),
+            ..Self::from_args(args)
+        })
+    }
+}
+
+pub struct ChartPlayback<'a> {
+    audio: audio::ChartAudio<'a>,
+    images: ChartImages<'a>,
+}
+
+impl<'a> ChartPlayback<'a> {
+    pub fn new(chart: &'a chart::Chart, no_audio: bool) -> Self {
+        Self {
+            audio: audio::ChartAudio::load(chart, no_audio),
+            images: ChartImages::new(chart),
+        }
+    }
+
+    /// Play one attempt. The countdown must match the chart's lead-in.
+    pub fn play_attempt(
+        &mut self,
+        out: &mut Stdout,
+        args: &Args,
+        identity: Option<&crate::results::Identity>,
+        destination: ResultDestination,
+        records: Option<&mut crate::results::Store>,
+    ) -> Result<ResultAction> {
+        play_with_assets(
+            out,
+            args,
+            &self.audio,
+            &mut self.images,
+            identity,
+            destination,
+            records,
+        )
     }
 }
 
 pub fn play_chart(
     out: &mut Stdout,
     args: &Args,
-    mut chart: chart::Chart,
+    chart: chart::Chart,
     identity: Option<crate::results::Identity>,
 ) -> Result<()> {
-    let opts = PlayOptions::from_args(args);
-    let bank = if args.no_audio {
-        audio::SampleBank::silent()
-    } else {
-        audio::SampleBank::with_settings(&chart.wav_paths, &chart.sample_settings)
-            .with_slices(&chart.sample_slices)
-            .with_layers(&chart.sound_layers)
-    };
-    chart.duration_ms =
-        bank.chart_duration_ms(&chart, opts.auto_ks, opts.synth_mode, opts.audio_lead_ms);
+    play_chart_with_destination(out, args, chart, identity, ResultDestination::Exit)
+}
+
+pub fn play_chart_with_destination(
+    out: &mut Stdout,
+    args: &Args,
+    chart: chart::Chart,
+    identity: Option<crate::results::Identity>,
+    destination: ResultDestination,
+) -> Result<()> {
+    let mut playback = ChartPlayback::new(&chart, args.no_audio);
+    while playback.play_attempt(out, args, identity.as_ref(), destination, None)?
+        == ResultAction::Retry
+    {}
+    Ok(())
+}
+
+pub fn play_attempt(
+    out: &mut Stdout,
+    args: &Args,
+    chart: &chart::Chart,
+    identity: Option<&crate::results::Identity>,
+    destination: ResultDestination,
+) -> Result<ResultAction> {
+    let audio = audio::ChartAudio::load(chart, args.no_audio);
+    play_loaded_attempt(out, args, &audio, identity, destination)
+}
+
+/// Play one attempt of the chart bound to the prepared audio.
+///
+/// The countdown must match the chart's lead-in.
+///
+/// Each attempt gets fresh playback state and reuses any decoded samples.
+/// Passing a separate chart is a compile-time error, even if both charts
+/// use the same sample IDs.
+///
+/// ```compile_fail,E0061
+/// use std::io::Stdout;
+/// use tapline::{audio::ChartAudio, chart::Chart, cli::Args, render::ResultDestination};
+///
+/// fn mismatched_attempt(out: &mut Stdout, args: &Args, chart_a: &Chart, chart_b: &Chart) {
+///     let audio = ChartAudio::load(chart_a, args.no_audio);
+///     let _ = tapline::runtime::play_loaded_attempt(
+///         out, args, chart_b, &audio, None, ResultDestination::Exit,
+///     );
+/// }
+/// ```
+pub fn play_loaded_attempt(
+    out: &mut Stdout,
+    args: &Args,
+    audio: &audio::ChartAudio<'_>,
+    identity: Option<&crate::results::Identity>,
+    destination: ResultDestination,
+) -> Result<ResultAction> {
+    play_with_assets(
+        out,
+        args,
+        audio,
+        &mut ChartImages::new(audio.chart()),
+        identity,
+        destination,
+        None,
+    )
+}
+
+fn play_with_assets(
+    out: &mut Stdout,
+    args: &Args,
+    audio: &audio::ChartAudio<'_>,
+    images: &mut ChartImages<'_>,
+    identity: Option<&crate::results::Identity>,
+    destination: ResultDestination,
+    records: Option<&mut crate::results::Store>,
+) -> Result<ResultAction> {
+    let opts = PlayOptions::from_args_and_audio(args, audio)?;
+    let chart = audio.chart();
+    let bank = audio.start_attempt(opts.synth_mode);
+    let duration_ms =
+        bank.chart_duration_ms(chart, opts.auto_ks, opts.synth_mode, opts.audio_lead_ms);
+    let mut chart = chart.clone();
+    chart.duration_ms = duration_ms;
     let mut game = game::Game::new(chart);
     log::info!(
         "play {:?} lanes {} notes {} bgm events {} keysounds {} audio {} auto_ks {}",
-        game.chart.title,
-        game.chart.lane_count,
-        game.chart.notes.len(),
-        game.chart.bgm.len(),
-        game.chart.wav_paths.len(),
+        game.chart().title,
+        game.chart().lane_count,
+        game.chart().notes.len(),
+        game.chart().bgm.len(),
+        game.chart().wav_paths.len(),
         bank.enabled,
         opts.auto_ks
     );
     execute!(out, terminal::Clear(terminal::ClearType::All))?;
-    run_game(out, &mut game, &bank, &opts)?;
+    run_game(out, &mut game, &bank, &opts, images)?;
     log::info!(
         "play over: completed {} score {} max combo {} perfect {} great {} good {} miss {} gauge {:.1}",
         game.completed,
@@ -70,26 +210,32 @@ pub fn play_chart(
         game.miss,
         game.gauge.value()
     );
-    let progress = if opts.autoplay {
-        "Autoplay: not saved".to_string()
-    } else {
-        save_result(identity.as_ref(), &game, args.auto_ks)
-    };
-    after_playback(bank, || show_result(out, &game, &progress))
+    after_playback(bank, || {
+        let progress = if opts.autoplay {
+            "Autoplay: not saved".to_string()
+        } else {
+            save_result(identity, &game, args.auto_ks, records)
+        };
+        show_result(out, &game, &progress, destination)
+    })
 }
 
 fn save_result(
     identity: Option<&crate::results::Identity>,
     game: &game::Game,
     auto_ks: bool,
+    records: Option<&mut crate::results::Store>,
 ) -> String {
+    if !game.completed {
+        return render::format_progress(game, None);
+    }
     let Some(identity) = identity else {
-        return "Results unavailable: chart identity unavailable".into();
+        return "No chart ID for saving".into();
     };
     let Some(path) = crate::results::data_path() else {
-        return "Results unavailable: no data directory".into();
+        return "No results directory".into();
     };
-    persist_result(&path, identity, game, auto_ks)
+    persist_result(&path, identity, game, auto_ks, records)
 }
 
 fn persist_result(
@@ -97,18 +243,22 @@ fn persist_result(
     identity: &crate::results::Identity,
     game: &game::Game,
     auto_ks: bool,
+    records: Option<&mut crate::results::Store>,
 ) -> String {
-    let Ok(mut store) = crate::results::Store::load(path) else {
-        return "Results unavailable: cannot read storage".into();
+    use crate::results::{self, UpdateError};
+
+    let result = match records {
+        Some(store) => results::update_cached(store, path, identity, game, auto_ks),
+        None => results::update(path, identity, game, auto_ks),
     };
-    let progress = render::format_progress(game, store.get(identity));
-    if !game.completed {
-        return progress;
-    }
-    store.record(identity, game, auto_ks);
-    match store.save(path) {
-        Ok(()) => progress,
-        Err(_) => format!("Result not saved: storage unavailable | {progress}"),
+    match result {
+        Ok(previous) => render::format_progress(game, previous.as_ref()),
+        Err(UpdateError::Read) => "Cannot read saved results".into(),
+        Err(UpdateError::Lock) => "Storage error: result unsaved".into(),
+        Err(UpdateError::Write(previous)) => {
+            let progress = render::format_progress(game, previous.as_ref());
+            format!("Storage error: result unsaved | {progress}")
+        }
     }
 }
 
@@ -118,50 +268,67 @@ fn after_playback<T, R>(playback: T, show_result: impl FnOnce() -> R) -> R {
 }
 
 const FRAME_DT: Duration = Duration::from_millis(16);
+const MAX_INPUT_EVENTS_PER_FRAME: usize = 32;
 
 fn run_game(
     out: &mut Stdout,
     game: &mut game::Game,
     bank: &audio::SampleBank,
     opts: &PlayOptions,
+    images: &mut ChartImages<'_>,
 ) -> Result<()> {
-    let mut bga = crate::bga::Presentation::new(&game.chart);
-    render::prepare_bga(game, &mut bga)?;
+    let (cols, rows) = terminal::size()?;
+    let visible = render::bga_panel_visible(cols, rows, game.chart().lane_count);
+    let mut bga = Presentation::with_cached_images(images, visible);
     let start = Instant::now();
     let mut next_frame = Instant::now() + FRAME_DT;
     let mut state = LoopState::new(build_auto_notes(game, opts));
-    let mut snapshot = f64::NEG_INFINITY;
 
     while !state.quit {
-        let now = elapsed_ms(start);
-        if game.advance_completion(now) {
-            log::info!("chart complete at {now:.0} ms");
+        let size = terminal::size()?;
+        if run_frame(
+            game,
+            bank,
+            opts,
+            &mut state,
+            (&mut bga, images),
+            size,
+            elapsed_ms(start),
+        )? {
             break;
         }
-        if now - snapshot >= 500.0 {
-            snapshot = now;
-            log::debug!(
-                "snapshot {:.0} ms of {:.0}, score {}, combo {}, perfect {} great {} good {} miss {}, gauge {:.1}, held {:?}",
-                now,
-                game.chart.duration_ms,
-                game.score,
-                game.combo,
-                game.perfect,
-                game.great,
-                game.good,
-                game.miss,
-                game.gauge.value(),
-                state.pressed_keys
-            );
-        }
-        if opts.autoplay && now >= opts.countdown_ms {
-            autoplay_frame(game, bank, opts, &mut state, now);
-        }
-        draw_frame(out, game, bank, opts, &mut state, &mut bga, now)?;
+        state.screen.present(out)?;
         pump_input(out, game, bank, opts, &mut state, start, next_frame)?;
         next_frame = advance_deadline(next_frame);
     }
     Ok(())
+}
+
+fn run_frame(
+    game: &mut game::Game,
+    bank: &audio::SampleBank,
+    opts: &PlayOptions,
+    state: &mut LoopState,
+    (bga, images): (&mut Presentation, &mut ChartImages<'_>),
+    size: (u16, u16),
+    wall_ms: f64,
+) -> Result<bool> {
+    let (cols, rows) = size;
+    let now = state.update_size(bank, game, wall_ms, cols, rows);
+    if advance_frame(game, bank, opts, state, now) {
+        return Ok(true);
+    }
+    let visible = render::bga_panel_visible(cols, rows, game.chart().lane_count);
+    bga.prepare_cached_images(images, visible);
+    draw_frame(game, bank, opts, state, bga, size, now)?;
+    Ok(false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Intro,
+    Gameplay,
+    SizeWarning(u16, u16),
 }
 
 struct LoopState {
@@ -170,25 +337,76 @@ struct LoopState {
     auto_cursor: usize,
     auto_held: Vec<(usize, f64)>,
     pressed_keys: HashSet<char>,
+    deferred_releases: Vec<usize>,
     bgm_cursor: usize,
     note_snd_cursor: usize,
-    prev_mode: u8,
+    prev_mode: Option<RenderMode>,
     auto_notes: Vec<(f64, usize, Option<u32>)>,
     screen: Screen,
+    intro_artwork: render::IntroArtwork,
+    paused: bool,
+    clock_ms: f64,
+    last_wall_ms: f64,
+    audio_end_ms: f64,
+    last_snapshot_ms: f64,
 }
 
 impl LoopState {
+    fn advance_completion(&self, game: &mut game::Game, now: f64) -> bool {
+        !self.paused && now >= self.audio_end_ms && game.advance_completion(now)
+    }
+
+    fn track_playback(&mut self, now: f64, duration: Option<Duration>) {
+        if let Some(duration) = duration {
+            let end = now + duration.as_secs_f64() * 1000.0 + 32.0;
+            self.audio_end_ms = self.audio_end_ms.max(end);
+        }
+    }
+
+    fn update_size(
+        &mut self,
+        bank: &audio::SampleBank,
+        game: &mut game::Game,
+        wall_ms: f64,
+        cols: u16,
+        rows: u16,
+    ) -> f64 {
+        let paused = !render::playfield_fits(cols, rows, game.chart().lane_count);
+        if !self.paused && !paused {
+            self.clock_ms += wall_ms - self.last_wall_ms;
+        }
+        self.last_wall_ms = wall_ms;
+        if paused != self.paused {
+            bank.set_paused(paused);
+        }
+        if self.paused && !paused && !self.deferred_releases.is_empty() {
+            game.check_misses(self.clock_ms);
+            self.deferred_releases
+                .drain(..)
+                .for_each(|lane| game.release(lane, self.clock_ms));
+        }
+        self.paused = paused;
+        self.clock_ms
+    }
+
     fn new(auto_notes: Vec<(f64, usize, Option<u32>)>) -> Self {
         Self {
             quit: false,
             auto_cursor: 0,
             auto_held: Vec::new(),
             pressed_keys: HashSet::new(),
+            deferred_releases: Vec::new(),
             bgm_cursor: 0,
             note_snd_cursor: 0,
-            prev_mode: 0,
+            prev_mode: None,
             auto_notes,
             screen: Screen::new(),
+            intro_artwork: render::IntroArtwork::default(),
+            paused: false,
+            clock_ms: 0.0,
+            last_wall_ms: 0.0,
+            audio_end_ms: 0.0,
+            last_snapshot_ms: f64::NEG_INFINITY,
         }
     }
 }
@@ -212,7 +430,7 @@ fn autoplay_frame(
             i += 1;
         }
     }
-    while let Some(note) = game.chart.notes.get(state.auto_cursor) {
+    while let Some(note) = game.chart().notes.get(state.auto_cursor) {
         if note.time_ms > now {
             break;
         }
@@ -234,7 +452,7 @@ fn build_auto_notes(game: &game::Game, opts: &PlayOptions) -> Vec<(f64, usize, O
         return Vec::new();
     }
     let mut v: Vec<_> = game
-        .chart
+        .chart()
         .notes
         .iter()
         .map(|n| (n.time_ms, n.lane, n.keysound))
@@ -243,56 +461,106 @@ fn build_auto_notes(game: &game::Game, opts: &PlayOptions) -> Vec<(f64, usize, O
     v
 }
 
-fn draw_frame(
-    out: &mut Stdout,
+fn advance_frame(
     game: &mut game::Game,
     bank: &audio::SampleBank,
     opts: &PlayOptions,
     state: &mut LoopState,
-    bga: &mut crate::bga::Presentation,
+    now: f64,
+) -> bool {
+    if !state.paused {
+        fire_scheduled_audio(bank, opts, state, game, now);
+        if opts.autoplay && now >= opts.countdown_ms {
+            autoplay_frame(game, bank, opts, state, now);
+        }
+        if now - state.last_snapshot_ms >= 500.0 {
+            state.last_snapshot_ms = now;
+            log::debug!(
+                "snapshot {:.0} ms of {:.0}, score {}, combo {}, perfect {} great {} good {} miss {}, gauge {:.1}, held {:?}",
+                now,
+                game.chart().duration_ms,
+                game.score,
+                game.combo,
+                game.perfect,
+                game.great,
+                game.good,
+                game.miss,
+                game.gauge.value(),
+                state.pressed_keys
+            );
+        }
+    }
+    let complete = now >= opts.countdown_ms && state.advance_completion(game, now);
+    if complete {
+        log::info!("chart complete at {now:.0} ms");
+    }
+    complete
+}
+
+fn draw_frame(
+    game: &mut game::Game,
+    bank: &audio::SampleBank,
+    opts: &PlayOptions,
+    state: &mut LoopState,
+    bga: &Presentation,
+    size @ (cols, rows): (u16, u16),
     now: f64,
 ) -> Result<()> {
-    fire_scheduled_audio(bank, opts, state, game, now);
-    let (cols, rows) = terminal::size()?;
+    let mode = if state.paused {
+        RenderMode::SizeWarning(cols, rows)
+    } else if now < opts.countdown_ms {
+        RenderMode::Intro
+    } else {
+        RenderMode::Gameplay
+    };
     state.screen.resize(cols, rows);
-    let mode: u8 = if now < opts.countdown_ms { 1 } else { 2 };
-    if mode != state.prev_mode {
-        log::info!(
-            "{} at {now:.0} ms",
-            if mode == 1 { "countdown" } else { "play" }
-        );
-        state.prev_mode = mode;
+    if state.prev_mode != Some(mode) {
+        if mode != RenderMode::Intro {
+            state.intro_artwork = render::IntroArtwork::default();
+        }
+        match mode {
+            RenderMode::SizeWarning(..) => {
+                render::draw_size_warning(&mut state.screen, game.chart().lane_count)?;
+            }
+            _ => queue!(state.screen, terminal::Clear(terminal::ClearType::All))?,
+        }
+        log::info!("{mode:?} at {now:.0} ms");
+        state.prev_mode = Some(mode);
     }
-    // Each frame is drawn whole on a blank model, so text that moves (the
-    // centred judgement counters when a count gains a digit) leaves no
-    // stale letters behind; `present` still sends only the changed cells.
-    queue!(state.screen, terminal::Clear(terminal::ClearType::All))?;
-    draw_mode(&mut state.screen, game, bank, opts, bga, mode, now)?;
-    state.screen.present(out)?;
+    if !state.paused {
+        draw_mode(state, game, bank, opts, bga, size, now)?;
+    }
     Ok(())
 }
 
 fn draw_mode(
-    screen: &mut Screen,
+    state: &mut LoopState,
     game: &mut game::Game,
     bank: &audio::SampleBank,
     opts: &PlayOptions,
-    bga: &mut crate::bga::Presentation,
-    mode: u8,
+    bga: &Presentation,
+    size: (u16, u16),
     now: f64,
 ) -> Result<()> {
-    if mode == 1 {
-        return render::draw_intro_full(
-            screen,
+    if now < opts.countdown_ms {
+        let audio_mode = match (opts.no_audio, opts.synth_mode) {
+            (true, _) => AudioMode::Silent,
+            (_, true) => AudioMode::Synth,
+            _ => AudioMode::Samples,
+        };
+        state.intro_artwork.prepare(game.chart(), size);
+        return render::draw_prepared_intro(
+            &mut state.screen,
             game,
             opts.countdown_ms - now,
+            audio_mode,
             bank.enabled,
-            bank.sample_count(),
-            bank.decode_failures,
+            (bank.sample_count(), bank.decode_failures),
+            &state.intro_artwork,
         );
     }
     game.check_misses(now);
-    render::draw(screen, game, bga, now)
+    render::draw_at_size(&mut state.screen, game, bga, size, now, opts.scroll_speed)
 }
 
 fn fire_scheduled_audio(
@@ -303,21 +571,30 @@ fn fire_scheduled_audio(
     now: f64,
 ) {
     let horizon = now + opts.audio_lead_ms;
-    while state.bgm_cursor < game.chart.bgm.len()
-        && game.chart.bgm[state.bgm_cursor].time_ms <= horizon
-    {
-        let event = &game.chart.bgm[state.bgm_cursor];
-        let gain = game.volume.gain(VolumeTarget::Bgm, event.time_ms);
-        bank.play_with_gain(event.keysound, gain);
-        state.bgm_cursor += 1;
-    }
-    while state.note_snd_cursor < state.auto_notes.len()
-        && state.auto_notes[state.note_snd_cursor].0 <= horizon
-    {
-        let (time_ms, lane, ks) = state.auto_notes[state.note_snd_cursor];
-        let gain = game.volume.gain(VolumeTarget::Key, time_ms);
-        bank.play_hit_with_gain(lane, ks, opts.synth_mode, gain);
-        state.note_snd_cursor += 1;
+    loop {
+        let bgm = game
+            .chart()
+            .bgm
+            .get(state.bgm_cursor)
+            .filter(|event| event.time_ms <= horizon);
+        let note = state
+            .auto_notes
+            .get(state.note_snd_cursor)
+            .filter(|note| note.0 <= horizon);
+        // BGM dispatches first at equal timestamps.
+        match (bgm, note) {
+            (Some(event), note) if note.is_none_or(|note| event.time_ms <= note.0) => {
+                let gain = game.volume.gain(VolumeTarget::Bgm, event.time_ms);
+                state.track_playback(now, bank.start_sound(event.keysound, gain));
+                state.bgm_cursor += 1;
+            }
+            (_, Some(&(time_ms, lane, ks))) => {
+                let gain = game.volume.gain(VolumeTarget::Key, time_ms);
+                state.track_playback(now, bank.start_hit(lane, ks, opts.synth_mode, gain));
+                state.note_snd_cursor += 1;
+            }
+            _ => break,
+        }
     }
 }
 
@@ -330,31 +607,48 @@ fn pump_input(
     start: Instant,
     next_frame: Instant,
 ) -> Result<()> {
-    loop {
-        let inst = Instant::now();
-        if inst >= next_frame {
-            return Ok(());
-        }
-        if !event::poll(next_frame - inst)? {
-            return Ok(());
-        }
-        let input = event::read()?;
-        log::debug!("event at {:.1} ms {input:?}", elapsed_ms(start));
-        if matches!(input, Event::Resize(..)) {
-            execute!(out, terminal::Clear(terminal::ClearType::All))?;
-            state.screen.invalidate();
-        }
-        let Event::Key(k) = input else {
-            continue;
+    process_frame_input(
+        next_frame,
+        |timeout| {
+            if event::poll(timeout)? {
+                let input = event::read()?;
+                log::debug!("event at {:.1} ms {input:?}", elapsed_ms(start));
+                Ok(Some(input))
+            } else {
+                Ok(None)
+            }
+        },
+        |input| {
+            let (cols, rows) = terminal::size()?;
+            let now = state.update_size(bank, game, elapsed_ms(start), cols, rows);
+            if matches!(input, Event::Resize(..)) {
+                execute!(out, terminal::Clear(terminal::ClearType::All))?;
+                state.screen.invalidate();
+            }
+            let Event::Key(k) = input else {
+                return Ok(false);
+            };
+            Ok(k.kind != KeyEventKind::Repeat
+                && handle_key(k.code, k.kind, game, bank, opts, state, now))
+        },
+    )
+}
+
+fn process_frame_input(
+    next_frame: Instant,
+    mut read_ready: impl FnMut(Duration) -> Result<Option<Event>>,
+    mut handle_event: impl FnMut(Event) -> Result<bool>,
+) -> Result<()> {
+    for _ in 0..MAX_INPUT_EVENTS_PER_FRAME {
+        let timeout = next_frame.saturating_duration_since(Instant::now());
+        let Some(input) = read_ready(timeout)? else {
+            break;
         };
-        if k.kind == KeyEventKind::Repeat {
-            continue;
+        if handle_event(input)? {
+            break;
         }
-        if handle_key(k.code, k.kind, game, bank, opts, state, elapsed_ms(start)) {
-            return Ok(());
-        }
-        let _ = out;
     }
+    Ok(())
 }
 
 fn handle_key(
@@ -376,16 +670,20 @@ fn handle_key(
             if now < opts.countdown_ms {
                 return false;
             }
-            let Some(lane) = lane_for_key(c, &game.chart.keys) else {
+            let Some(lane) = lane_for_key(c, &game.chart().keys) else {
                 return false;
             };
             match kind {
-                KeyEventKind::Press => {
+                KeyEventKind::Press if !state.paused => {
+                    game.check_misses(now);
+                    if game.gameplay_ended(now) {
+                        return false;
+                    }
                     state.pressed_keys.insert(c.to_ascii_uppercase());
                     let ks = game.hit(lane, now);
                     if !opts.auto_ks {
                         let gain = game.volume.gain(VolumeTarget::Key, now);
-                        bank.play_hit_with_gain(lane, ks, opts.synth_mode, gain);
+                        state.track_playback(now, bank.start_hit(lane, ks, opts.synth_mode, gain));
                     }
                 }
                 KeyEventKind::Release
@@ -393,9 +691,14 @@ fn handle_key(
                         && !state
                             .pressed_keys
                             .iter()
-                            .any(|&key| lane_for_key(key, &game.chart.keys) == Some(lane)) =>
+                            .any(|&key| lane_for_key(key, &game.chart().keys) == Some(lane)) =>
                 {
-                    game.release(lane, now);
+                    if state.paused {
+                        state.deferred_releases.push(lane);
+                    } else {
+                        game.check_misses(now);
+                        game.release(lane, now);
+                    }
                 }
                 _ => {}
             }
@@ -415,16 +718,34 @@ fn advance_deadline(next_frame: Instant) -> Instant {
     }
 }
 
-fn show_result(out: &mut Stdout, game: &game::Game, progress: &str) -> Result<()> {
-    execute!(out, terminal::Clear(terminal::ClearType::All))?;
-    render::draw_result_with_progress(out, game, progress)?;
+fn show_result(
+    out: &mut Stdout,
+    game: &game::Game,
+    progress: &str,
+    destination: ResultDestination,
+) -> Result<ResultAction> {
+    wait_for_result_action(terminal::size()?, event::read, |cols, rows| {
+        queue!(out, terminal::Clear(terminal::ClearType::All))?;
+        render::draw_result_content(out, game, cols, rows, progress, destination)
+    })
+}
+
+fn wait_for_result_action(
+    (cols, rows): (u16, u16),
+    mut read: impl FnMut() -> std::io::Result<Event>,
+    mut draw: impl FnMut(u16, u16) -> Result<()>,
+) -> Result<ResultAction> {
+    draw(cols, rows)?;
     loop {
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Press {
-                    return Ok(());
-                }
+        match read()? {
+            Event::Resize(cols, rows) => draw(cols, rows)?,
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                return Ok(match key.code {
+                    KeyCode::Char('r' | 'R') => ResultAction::Retry,
+                    _ => ResultAction::Dismiss,
+                });
             }
+            _ => {}
         }
     }
 }
@@ -443,6 +764,78 @@ pub fn elapsed_ms(start: Instant) -> f64 {
 mod tests {
     use super::*;
     use crate::chart::keys_for;
+
+    #[test]
+    fn overdue_frames_process_lane_input_and_escape() {
+        let mut game = ready_game();
+        let mut state = LoopState::new(Vec::new());
+        let bank = SampleBank::silent();
+        let options = opts(false);
+        let mut keys = [KeyCode::Char('s'), KeyCode::Esc, KeyCode::Char('s')].into_iter();
+        let deadline = Instant::now() - Duration::from_millis(40);
+
+        process_frame_input(
+            deadline,
+            |timeout| {
+                assert_eq!(timeout, Duration::ZERO);
+                Ok(keys
+                    .next()
+                    .map(|code| Event::Key(event::KeyEvent::new(code, event::KeyModifiers::NONE))))
+            },
+            |input| {
+                let Event::Key(key) = input else {
+                    unreachable!();
+                };
+                Ok(handle_key(
+                    key.code, key.kind, &mut game, &bank, &options, &mut state, 3000.0,
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(game.perfect, 1);
+        assert!(state.quit);
+        assert_eq!(keys.next(), Some(KeyCode::Char('s')));
+    }
+
+    #[test]
+    fn busy_overdue_frames_bound_input_and_resume_on_the_next_frame() {
+        let deadline = Instant::now() - Duration::from_millis(40);
+        let mut handled = 0;
+        for frame in 1..=2 {
+            process_frame_input(
+                deadline,
+                |timeout| {
+                    assert_eq!(timeout, Duration::ZERO);
+                    Ok(Some(Event::FocusGained))
+                },
+                |_| {
+                    handled += 1;
+                    assert!(handled <= frame * MAX_INPUT_EVENTS_PER_FRAME);
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            assert_eq!(handled, frame * MAX_INPUT_EVENTS_PER_FRAME);
+        }
+    }
+
+    #[test]
+    fn on_time_frames_wait_for_input_until_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut polls = 0;
+        process_frame_input(
+            deadline,
+            |timeout| {
+                assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(60));
+                polls += 1;
+                Ok(None)
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(polls, 1);
+    }
 
     #[test]
     fn lane_for_key_matches_case_insensitively() {
@@ -520,7 +913,245 @@ mod tests {
     use crate::chart::{Chart, Note};
     use crate::game::Game;
 
-    fn base_chart(lane_count: usize, notes: Vec<Note>) -> Chart {
+    #[test]
+    fn undersized_frame_warns_and_keeps_chart_time_and_scheduled_audio_paused() {
+        let mut chart = base_chart(
+            4,
+            vec![Note {
+                time_ms: 3000.0,
+                ..Note::default()
+            }],
+        );
+        chart.bgm = vec![BgmEvent {
+            time_ms: 3000.0,
+            keysound: 1,
+        }];
+        let mut images = ChartImages::new(&chart);
+        let mut game = Game::new(chart.clone());
+        let bank = SampleBank::silent();
+        let options = opts(true);
+        let mut state = LoopState::new(build_auto_notes(&game, &options));
+        let mut bga = Presentation::with_cached_images(&mut images, false);
+
+        state.update_size(&bank, &mut game, 3000.0, 40, 24);
+        for (size, wall_ms, warning_drawn, cursor) in [
+            ((28, 24), 3200.0, true, 0),
+            ((28, 24), 3216.0, false, 0),
+            ((27, 24), 3232.0, true, 0),
+            ((27, 23), 3248.0, true, 0),
+            ((29, 24), 3400.0, false, 1),
+        ] {
+            assert!(!run_frame(
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                (&mut bga, &mut images),
+                size,
+                wall_ms,
+            )
+            .unwrap());
+            if state.paused && !warning_drawn {
+                assert!(!state.screen.has_touched_cells());
+            }
+            let mut output = Vec::new();
+            state.screen.present(&mut output).unwrap();
+            let output = String::from_utf8(output).unwrap();
+
+            assert_eq!(output.contains("Paused: need 29x13"), warning_drawn);
+            assert_eq!(output.contains('═'), !state.paused);
+            if state.paused && !warning_drawn {
+                assert!(output.is_empty());
+            }
+            assert_eq!(state.clock_ms, 3000.0);
+            assert_eq!((state.bgm_cursor, state.note_snd_cursor), (cursor, cursor));
+        }
+    }
+
+    #[test]
+    fn insufficient_dimensions_freeze_startup_and_resize_judgments() {
+        let bank = SampleBank::silent();
+        let mut game = Game::new(base_chart(
+            14,
+            vec![Note {
+                time_ms: 3000.0,
+                lane: 13,
+                ..Note::default()
+            }],
+        ));
+        let mut state = LoopState::new(Vec::new());
+        [
+            (5000.0, 80, 24, 0.0),
+            (6000.0, 99, 24, 0.0),
+            (9000.0, 99, 24, 3000.0),
+            (9010.0, 80, 24, 3000.0),
+            (19000.0, 80, 24, 3000.0),
+            (20000.0, 99, 12, 3000.0),
+            (21000.0, 99, 24, 3000.0),
+        ]
+        .into_iter()
+        .for_each(|(wall, cols, rows, expected)| {
+            let now = state.update_size(&bank, &mut game, wall, cols, rows);
+            assert_eq!(now, expected);
+            if !state.paused {
+                game.check_misses(now);
+            }
+            if state.paused {
+                handle_key(
+                    KeyCode::Char('m'),
+                    KeyEventKind::Press,
+                    &mut game,
+                    &bank,
+                    &opts(false),
+                    &mut state,
+                    now,
+                );
+            }
+            assert_eq!((game.perfect, game.miss), (0, 0));
+            assert!(!game.note_state(0).hit);
+        });
+        let now = state.update_size(&bank, &mut game, 21010.0, 99, 24);
+        handle_key(
+            KeyCode::Char('m'),
+            KeyEventKind::Press,
+            &mut game,
+            &bank,
+            &opts(false),
+            &mut state,
+            now,
+        );
+        assert_eq!((game.perfect, game.miss), (1, 0));
+    }
+
+    #[test]
+    fn revealing_bga_keeps_audio_and_input_on_time_while_loading() {
+        use std::sync::mpsc;
+
+        let times = [3000.0, 3100.0];
+        let mut chart = base_chart(
+            4,
+            times
+                .into_iter()
+                .map(|time_ms| Note {
+                    time_ms,
+                    keysound: Some(1),
+                    ..Note::default()
+                })
+                .collect(),
+        );
+        chart.bgm = times
+            .into_iter()
+            .map(|time_ms| BgmEvent {
+                time_ms,
+                keysound: 1,
+            })
+            .collect();
+        let mut game = Game::new(chart.clone());
+        let bank = SampleBank::silent();
+        let options = opts(true);
+        let mut state = LoopState::new(build_auto_notes(&game, &options));
+        let mut images = ChartImages::new(&chart);
+        let mut bga =
+            Presentation::with_cached_images(&mut images, render::bga_panel_visible(40, 24, 4));
+        let now = state.update_size(&bank, &mut game, 2900.0, 40, 24);
+        assert_eq!(now, 2900.0);
+
+        let (started, loading) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let visible = render::bga_panel_visible(80, 24, 4);
+        bga.prepare_with(&mut images, visible, move |chart| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            crate::bga::load_bitmaps(chart)
+        });
+        loading.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Keep the loader held while two separate audio events and key presses are due.
+        for (index, wall_ms) in times.into_iter().enumerate() {
+            bga.prepare_cached_images(&mut images, visible);
+            let now = state.update_size(&bank, &mut game, wall_ms - 1.0, 80, 24);
+            fire_scheduled_audio(&bank, &options, &mut state, &game, now);
+            assert_eq!((state.bgm_cursor, state.note_snd_cursor), (index, index));
+
+            let now = state.update_size(&bank, &mut game, wall_ms, 80, 24);
+            fire_scheduled_audio(&bank, &options, &mut state, &game, now);
+            assert_eq!(
+                (state.bgm_cursor, state.note_snd_cursor),
+                (index + 1, index + 1)
+            );
+            handle_key(
+                KeyCode::Char('s'),
+                KeyEventKind::Press,
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+            assert_eq!((game.perfect, game.miss), (index as u32 + 1, 0));
+        }
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn resize_pause_reconciles_only_lanes_that_lose_their_last_binding() {
+        let notes = [0, 1, 2].map(|lane| Note {
+            time_ms: 3000.0,
+            end_ms: Some(5000.0),
+            lane,
+            ..Note::default()
+        });
+        let mut game = Game::new(base_chart(5, notes.to_vec()));
+        let mut state = LoopState::new(Vec::new());
+        let bank = SampleBank::silent();
+        let options = opts(false);
+        let now = state.update_size(&bank, &mut game, 3000.0, 80, 24);
+        for key in ['s', 'd', 'f', 'j'] {
+            handle_key(
+                KeyCode::Char(key),
+                KeyEventKind::Press,
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+        }
+
+        state.update_size(&bank, &mut game, 4000.0, 80, 24);
+        let now = state.update_size(&bank, &mut game, 7000.0, 20, 24);
+        for (key, kind) in [
+            ('S', KeyEventKind::Release),
+            ('F', KeyEventKind::Release),
+            ('s', KeyEventKind::Press),
+        ] {
+            handle_key(
+                KeyCode::Char(key),
+                kind,
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+        }
+        assert_eq!((game.perfect, game.miss), (3, 0));
+        assert!(game.note_states().iter().all(|note| !note.hit));
+
+        let now = state.update_size(&bank, &mut game, 9000.0, 80, 24);
+        assert_eq!(now, 4000.0);
+        assert_eq!(game.flash.last_judgment_at, now);
+        assert_eq!((game.perfect, game.miss), (3, 1));
+        assert!(game.note_state(0).hit);
+        assert_eq!(game.note_state(1).held_since, Some(3000.0));
+        assert_eq!(game.note_state(2).held_since, Some(3000.0));
+
+        let now = state.update_size(&bank, &mut game, 10200.0, 80, 24);
+        game.advance_completion(now);
+        assert_eq!((game.perfect, game.miss), (5, 1));
+    }
+
+    pub(super) fn base_chart(lane_count: usize, notes: Vec<Note>) -> Chart {
         Chart {
             title: "t".into(),
             bpm: 120.0,
@@ -532,10 +1163,12 @@ mod tests {
         }
     }
 
-    fn opts(auto_ks: bool) -> PlayOptions {
+    pub(super) fn opts(auto_ks: bool) -> PlayOptions {
         PlayOptions {
+            scroll_speed: 1.0,
             countdown_ms: 2000.0,
             synth_mode: true,
+            no_audio: false,
             auto_ks,
             audio_lead_ms: 0.0,
             autoplay: false,
@@ -640,12 +1273,250 @@ mod tests {
     }
 
     #[test]
+    fn short_bgm_only_chart_waits_for_countdown_after_audio_ends() {
+        let (bank, mut output) = audio::playback_test_bank();
+        let options = PlayOptions {
+            synth_mode: false,
+            audio_lead_ms: 2500.0,
+            ..opts(false)
+        };
+        let mut chart = crate::bms::load_bytes(
+            std::path::Path::new("short.bms"),
+            b"#BPM 120\n#WAV02 short.wav\n#00001:02\n",
+            options.countdown_ms,
+            0,
+        )
+        .unwrap();
+        chart.duration_ms = bank.chart_duration_ms(&chart, false, false, options.audio_lead_ms);
+        assert_eq!(chart.duration_ms, 112.0);
+        let mut game = Game::new(chart);
+        let mut state = LoopState::new(Vec::new());
+
+        assert!(!advance_frame(&mut game, &bank, &options, &mut state, 0.0));
+        assert!(output.by_ref().take(2048).any(|sample| sample > 0.0));
+        assert!(output.skip(10_000).take(100).all(|sample| sample == 0.0));
+        assert_eq!(state.audio_end_ms, 112.0);
+
+        for now in [state.audio_end_ms, options.countdown_ms - 1.0] {
+            assert!(!advance_frame(&mut game, &bank, &options, &mut state, now));
+            assert!(!game.completed);
+        }
+        assert!(advance_frame(
+            &mut game,
+            &bank,
+            &options,
+            &mut state,
+            options.countdown_ms,
+        ));
+        assert!(game.completed);
+    }
+
+    #[test]
+    fn overdue_final_bgm_plays_before_gameplay_completes() {
+        let (bank, mut output) = audio::playback_test_bank();
+        let options = PlayOptions {
+            synth_mode: false,
+            ..opts(false)
+        };
+        let mut chart = base_chart(
+            4,
+            vec![Note {
+                time_ms: 3000.0,
+                keysound: Some(2),
+                ..Note::default()
+            }],
+        );
+        chart.bgm.push(BgmEvent {
+            time_ms: 4000.0,
+            keysound: 2,
+        });
+        chart.duration_ms = bank.chart_duration_ms(&chart, false, false, 0.0);
+        assert_eq!(chart.duration_ms, 4112.0);
+        let mut game = Game::new(chart);
+        let mut state = LoopState::new(Vec::new());
+        game.hit(0, 3000.0);
+        assert_eq!(game.perfect, 1);
+
+        let now = state.update_size(&bank, &mut game, 3999.0, 80, 24);
+        assert!(!advance_frame(&mut game, &bank, &options, &mut state, now));
+        assert_eq!(state.bgm_cursor, 0);
+        assert_eq!(output.next(), Some(0.0));
+
+        let now = state.update_size(&bank, &mut game, 5000.0, 80, 24);
+        assert!(game.gameplay_ended(now));
+        assert!(!advance_frame(&mut game, &bank, &options, &mut state, now));
+        assert_eq!(state.bgm_cursor, 1);
+        assert!(output.by_ref().take(2048).any(|sample| sample > 0.0));
+        assert_eq!(state.audio_end_ms, 5112.0);
+
+        let now = state.update_size(&bank, &mut game, 5079.0, 80, 24);
+        assert!(!advance_frame(&mut game, &bank, &options, &mut state, now));
+        assert!(!game.completed);
+
+        let now = state.update_size(&bank, &mut game, 5112.0, 80, 24);
+        assert!(advance_frame(&mut game, &bank, &options, &mut state, now));
+        assert!(game.completed);
+    }
+
+    #[test]
+    fn completion_waits_only_for_started_or_scheduled_note_audio() {
+        for (auto_ks, press, expected_end) in [
+            (false, false, 2192.0),
+            (false, true, 14_172.0),
+            (true, false, 14_032.0),
+        ] {
+            let (bank, _output) = audio::playback_test_bank();
+            let options = PlayOptions {
+                synth_mode: false,
+                ..opts(auto_ks)
+            };
+            let mut chart = base_chart(
+                4,
+                vec![Note {
+                    time_ms: 2000.0,
+                    keysound: Some(1),
+                    ..Note::default()
+                }],
+            );
+            chart.duration_ms = bank.chart_duration_ms(&chart, auto_ks, false, 0.0);
+            assert_eq!(
+                chart.duration_ms,
+                if auto_ks { expected_end } else { 2192.0 }
+            );
+            let mut game = Game::new(chart);
+            let mut state = LoopState::new(build_auto_notes(&game, &options));
+            assert!(!advance_frame(
+                &mut game, &bank, &options, &mut state, 2000.0
+            ));
+            if press {
+                handle_key(
+                    KeyCode::Char('s'),
+                    KeyEventKind::Press,
+                    &mut game,
+                    &bank,
+                    &options,
+                    &mut state,
+                    2140.0,
+                );
+            }
+            assert!(!advance_frame(
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                expected_end - 1.0,
+            ));
+            assert!(advance_frame(
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                expected_end,
+            ));
+            assert_eq!((game.good, game.miss), if press { (1, 0) } else { (0, 1) });
+        }
+    }
+
+    #[test]
+    fn completion_waits_for_an_invisible_keysound_played_by_a_manual_press() {
+        let (bank, _output) = audio::playback_test_bank();
+        let bank = bank
+            .with_slices(
+                &[(
+                    1,
+                    chart::SampleSlice {
+                        start_ms: 2000.0,
+                        duration_ms: None,
+                    },
+                )]
+                .into(),
+            )
+            .with_layers(&[(3, vec![2, 1, 99])].into());
+        for auto_ks in [false, true] {
+            let mut chart = base_chart(
+                4,
+                vec![Note {
+                    time_ms: 2000.0,
+                    lane: 0,
+                    keysound: Some(2),
+                    ..Note::default()
+                }],
+            );
+            chart.invisible_notes.push(chart::InvisibleNote {
+                time_ms: 4000.0,
+                lane: 0,
+                keysound: 3,
+            });
+            let opts = PlayOptions {
+                synth_mode: false,
+                ..opts(auto_ks)
+            };
+            chart.duration_ms = bank.chart_duration_ms(&chart, auto_ks, false, 0.0);
+            assert_eq!(chart.duration_ms, 6500.0);
+            let mut game = Game::new(chart);
+            let mut state = LoopState::new(build_auto_notes(&game, &opts));
+            for now in [2000.0, 6400.0] {
+                fire_scheduled_audio(&bank, &opts, &mut state, &game, now);
+                handle_key(
+                    KeyCode::Char('s'),
+                    KeyEventKind::Press,
+                    &mut game,
+                    &bank,
+                    &opts,
+                    &mut state,
+                    now,
+                );
+            }
+            assert_eq!((game.perfect, game.miss), (1, 0));
+            assert_eq!(state.advance_completion(&mut game, 6500.0), auto_ks);
+            if !auto_ks {
+                let audio_end = state.audio_end_ms;
+                for now in [6500.0, 7500.0, 8500.0, 16_399.0] {
+                    handle_key(
+                        KeyCode::Char('s'),
+                        KeyEventKind::Press,
+                        &mut game,
+                        &bank,
+                        &opts,
+                        &mut state,
+                        now,
+                    );
+                    assert_eq!(state.audio_end_ms, audio_end);
+                    assert!(!game.completed);
+                }
+                assert!(!state.advance_completion(&mut game, 16_399.0));
+                assert!(!game.completed);
+                assert!(state.advance_completion(&mut game, 16_432.0));
+            }
+        }
+    }
+
+    #[test]
+    fn lane_presses_can_judge_pending_notes_at_chart_end() {
+        let mut chart = ready_game().chart().clone();
+        chart.duration_ms = 3000.0;
+        let mut game = Game::new(chart);
+        let bank = SampleBank::silent();
+        let mut state = LoopState::new(Vec::new());
+        handle_key(
+            KeyCode::Char('s'),
+            KeyEventKind::Press,
+            &mut game,
+            &bank,
+            &opts(false),
+            &mut state,
+            3000.0,
+        );
+        assert_eq!(game.perfect, 1);
+    }
+
+    #[test]
     fn loop_state_new_zeroes_cursors_and_flags() {
         let s = LoopState::new(Vec::new());
         assert!(!s.quit);
         assert_eq!(s.bgm_cursor, 0);
         assert_eq!(s.note_snd_cursor, 0);
-        assert_eq!(s.prev_mode, 0);
+        assert_eq!(s.prev_mode, None);
         assert!(s.auto_notes.is_empty());
     }
 
@@ -655,18 +1526,14 @@ mod tests {
             Note {
                 time_ms: 1000.0,
                 lane: 0,
-                hit: false,
                 keysound: Some(1),
                 end_ms: None,
-                held_since: None,
             },
             Note {
                 time_ms: 500.0,
                 lane: 1,
-                hit: false,
                 keysound: Some(2),
                 end_ms: None,
-                held_since: None,
             },
         ];
         let game = Game::new(base_chart(4, notes));
@@ -680,26 +1547,20 @@ mod tests {
             Note {
                 time_ms: 1000.0,
                 lane: 0,
-                hit: false,
                 keysound: Some(1),
                 end_ms: None,
-                held_since: None,
             },
             Note {
                 time_ms: 500.0,
                 lane: 1,
-                hit: false,
                 keysound: Some(2),
                 end_ms: None,
-                held_since: None,
             },
             Note {
                 time_ms: 800.0,
                 lane: 2,
-                hit: false,
                 keysound: Some(3),
                 end_ms: None,
-                held_since: None,
             },
         ];
         let game = Game::new(base_chart(4, notes));
@@ -723,6 +1584,14 @@ mod tests {
     }
 
     #[test]
+    fn play_options_use_scroll_speed_from_args() {
+        use clap::Parser;
+
+        let args = Args::parse_from(["tapline", "--scroll-speed", "2"]);
+        assert_eq!(PlayOptions::from_args(&args).scroll_speed, 2.0);
+    }
+
+    #[test]
     fn play_options_from_args_carries_over_the_audio_lead() {
         use crate::cli::Args;
         use clap::Parser;
@@ -740,6 +1609,49 @@ mod tests {
         assert!(opts.auto_ks);
     }
 
+    #[test]
+    fn play_options_from_args_and_audio_follows_the_prepared_audio_mute_setting() {
+        use crate::cli::Args;
+        use clap::Parser;
+
+        let chart = chart::built_in(120.0, 2000.0);
+        for (args_no_audio, audio_no_audio) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut args = Args::parse_from(["tapline"]);
+            args.no_audio = args_no_audio;
+            let audio = audio::ChartAudio::load(&chart, audio_no_audio);
+            let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+            assert_eq!(
+                opts.no_audio, audio_no_audio,
+                "no_audio must track the prepared audio, not args.no_audio \
+                 (args={args_no_audio}, audio={audio_no_audio})"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_options_preserve_the_cli_countdown_for_each_chart_source() {
+        use crate::cli::{load_chart, ChartChoice};
+        use clap::Parser;
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let choices = [
+            ChartChoice::BuiltIn,
+            ChartChoice::File(fixtures.join("sample.bms")),
+            ChartChoice::File(fixtures.join("minimal.bmson")),
+        ];
+        for countdown in ["0", "2000", "500.5"] {
+            let args = Args::parse_from(["tapline", "--countdown-ms", countdown, "--no-audio"]);
+            for choice in &choices {
+                let chart = load_chart(choice, &args).unwrap().unwrap();
+                let audio = audio::ChartAudio::load(&chart, true);
+                let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+                assert_eq!(opts.countdown_ms, args.countdown_ms);
+            }
+        }
+    }
+
     // ---------- fire_scheduled_audio ----------
 
     use crate::audio::SampleBank;
@@ -755,7 +1667,60 @@ mod tests {
     }
 
     #[test]
-    fn draw_frame_schedules_countdown_audio_at_each_lead_time() {
+    fn later_bgm_replaces_automatic_keysound_in_one_or_two_frames() {
+        for frames in [&[1010.0][..], &[1000.0, 1010.0]] {
+            assert_shared_sample_gain(1010.0, frames, 1.0);
+        }
+    }
+
+    #[test]
+    fn simultaneous_automatic_keysound_replaces_bgm() {
+        assert_shared_sample_gain(1000.0, &[1000.0], 128.0 / 255.0);
+    }
+
+    fn assert_shared_sample_gain(bgm_time: f64, frames: &[f64], expected_gain: f32) {
+        let mut chart = base_chart(
+            4,
+            vec![Note {
+                time_ms: 1000.0,
+                keysound: Some(2),
+                ..Note::default()
+            }],
+        );
+        chart.bgm.push(BgmEvent {
+            time_ms: bgm_time,
+            keysound: 2,
+        });
+        chart.volume_events.push(crate::chart::VolumeEvent {
+            time_ms: 1000.0,
+            target: VolumeTarget::Key,
+            volume: 128,
+        });
+        let game = Game::new(chart);
+        let options = PlayOptions {
+            synth_mode: false,
+            ..opts(true)
+        };
+        let mut state = LoopState::new(build_auto_notes(&game, &options));
+        let (bank, mut output) = audio::playback_test_bank();
+        for &now in frames {
+            fire_scheduled_audio(&bank, &options, &mut state, &game, now);
+        }
+        // The mixer can emit startup silence and a few buffered samples from the old voice.
+        let surviving_sample = output
+            .by_ref()
+            .take(2048)
+            .filter(|&sample| sample != 0.0)
+            .last();
+        assert_eq!(
+            surviving_sample,
+            Some(0.25 * expected_gain),
+            "frames: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn scheduled_audio_plays_during_countdown_at_each_lead_time() {
         for auto_ks in [false, true] {
             let times = [2000.0, 2032.0, 2064.0];
             let notes = times
@@ -763,10 +1728,8 @@ mod tests {
                 .map(|&time_ms| Note {
                     time_ms,
                     lane: 0,
-                    hit: false,
                     keysound: Some(1),
                     end_ms: None,
-                    held_since: None,
                 })
                 .collect();
             let mut chart = base_chart(4, notes);
@@ -782,8 +1745,6 @@ mod tests {
             let mut options = opts(auto_ks);
             options.audio_lead_ms = 80.0;
             let mut state = LoopState::new(build_auto_notes(&game, &options));
-            let mut out = std::io::stdout();
-
             for (now, expected) in [
                 (1919.0, 0),
                 (1920.0, 1),
@@ -793,11 +1754,7 @@ mod tests {
                 (1984.0, 3),
                 (2000.0, 3),
             ] {
-                // Rendering can fail without a terminal; audio must still be scheduled.
-                let mut bga = crate::bga::Presentation::new(&game.chart);
-                let _ = draw_frame(
-                    &mut out, &mut game, &bank, &options, &mut state, &mut bga, now,
-                );
+                assert!(!advance_frame(&mut game, &bank, &options, &mut state, now));
                 assert_eq!(state.bgm_cursor, expected, "BGM at {now} ms");
                 assert_eq!(
                     state.note_snd_cursor,
@@ -805,7 +1762,7 @@ mod tests {
                     "keysounds at {now} ms (auto_ks={auto_ks})"
                 );
                 assert_eq!(game.miss, 0);
-                assert!(game.chart.notes.iter().all(|note| !note.hit));
+                assert!(game.note_states().iter().all(|note| !note.hit));
             }
         }
     }
@@ -924,18 +1881,14 @@ mod tests {
             Note {
                 time_ms: 200.0,
                 lane: 0,
-                hit: false,
                 keysound: Some(1),
                 end_ms: None,
-                held_since: None,
             },
             Note {
                 time_ms: 400.0,
                 lane: 1,
-                hit: false,
                 keysound: Some(2),
                 end_ms: None,
-                held_since: None,
             },
         ];
         let game = Game::new(base_chart(4, notes));
@@ -977,21 +1930,65 @@ mod tests {
             Note {
                 time_ms: 3000.0,
                 lane: 0,
-                hit: false,
                 keysound: Some(1),
                 end_ms: None,
-                held_since: None,
             },
             Note {
                 time_ms: 3200.0,
                 lane: 0,
-                hit: false,
                 keysound: Some(2),
                 end_ms: None,
-                held_since: None,
             },
         ];
         Game::new(base_chart(4, notes))
+    }
+
+    #[test]
+    fn last_key_release_judges_both_overlapping_bms_long_notes() {
+        let mut chart = crate::bms::load_bytes(
+            std::path::Path::new("overlap.bms"),
+            b"#BPM 120\n#LNMODE 1\n#LNOBJ 03\n#00151:01000100\n#00111:00020003\n",
+            0.0,
+            0,
+        )
+        .unwrap();
+        chart.keys[0] = vec!['F', 'J'];
+        let mut game = Game::new(chart);
+        let mut state = LoopState::new(Vec::new());
+        let bank = SampleBank::silent();
+        let options = PlayOptions {
+            countdown_ms: 0.0,
+            ..opts(false)
+        };
+        let mut send_key = |game: &mut Game, key, kind, now| {
+            handle_key(
+                KeyCode::Char(key),
+                kind,
+                game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+        };
+
+        send_key(&mut game, 'f', KeyEventKind::Press, 2000.0);
+        send_key(&mut game, 'j', KeyEventKind::Press, 2500.0);
+        send_key(&mut game, 'f', KeyEventKind::Release, 2600.0);
+        assert_eq!((game.perfect, game.miss), (2, 0));
+        assert!(game
+            .note_states()
+            .iter()
+            .all(|note| note.held_since.is_some()));
+
+        send_key(&mut game, 'j', KeyEventKind::Release, 2750.0);
+        assert_eq!((game.perfect, game.miss), (2, 2));
+        assert!(game
+            .note_states()
+            .iter()
+            .all(|note| note.hit && note.held_since.is_none()));
+        game.check_misses(3500.0);
+        assert_eq!((game.perfect, game.miss), (2, 2));
     }
 
     #[test]
@@ -1041,15 +2038,15 @@ mod tests {
                             now,
                         );
                         if index < 6 {
-                            assert!(!game.chart.notes[0].hit);
-                            assert_eq!(game.chart.notes[0].held_since, Some(3000.0));
+                            assert!(!game.note_state(0).hit);
+                            assert_eq!(game.note_state(0).held_since, Some(3000.0));
                             assert_eq!(
                                 (game.perfect, game.great, game.good, game.miss),
                                 (1, 0, 0, 0)
                             );
                         } else {
-                            assert!(game.chart.notes[0].hit);
-                            assert_eq!(game.chart.notes[0].held_since, None);
+                            assert!(game.note_state(0).hit);
+                            assert_eq!(game.note_state(0).held_since, None);
                             let expected = match release_ms {
                                 4000.0 => (1, 0, 0, 1),
                                 5000.0 => (2, 0, 0, 0),
@@ -1061,6 +2058,52 @@ mod tests {
                     });
             });
         });
+    }
+
+    #[test]
+    fn remapped_scratch_holds_until_both_aliases_are_released() {
+        let lanes = chart::Lane::sides(6, Some(7), true, false);
+        let mut chart = base_chart(
+            lanes.len(),
+            vec![Note {
+                time_ms: 3000.0,
+                end_ms: Some(5000.0),
+                lane: 5,
+                ..Note::default()
+            }],
+        );
+        chart.lanes = lanes;
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/keymap.json"
+        ));
+        crate::cli::Keymap::load(Some(path))
+            .unwrap()
+            .apply(&mut chart);
+        let mut game = Game::new(chart);
+        let mut state = LoopState::new(Vec::new());
+        let bank = SampleBank::silent();
+        let options = opts(false);
+        let mut key = |game: &mut Game, c, kind, now| {
+            handle_key(
+                KeyCode::Char(c),
+                kind,
+                game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+        };
+
+        key(&mut game, 'a', KeyEventKind::Press, 3000.0);
+        assert_eq!(game.perfect, 0);
+        key(&mut game, 'z', KeyEventKind::Press, 3000.0);
+        key(&mut game, '/', KeyEventKind::Press, 3200.0);
+        key(&mut game, 'Z', KeyEventKind::Release, 3400.0);
+        assert_eq!(game.note_state(0).held_since, Some(3000.0));
+        key(&mut game, '/', KeyEventKind::Release, 5000.0);
+        assert_eq!((game.perfect, game.miss), (2, 0));
     }
 
     #[test]
@@ -1094,8 +2137,8 @@ mod tests {
                     now,
                 );
             });
-            assert!(game.chart.notes[0].hit);
-            assert_eq!(game.chart.notes[1].held_since, Some(3000.0));
+            assert!(game.note_state(0).hit);
+            assert_eq!(game.note_state(1).held_since, Some(3000.0));
             assert_eq!((game.perfect, game.miss), (2, 1));
             handle_key(
                 KeyCode::Char(';'),
@@ -1106,7 +2149,7 @@ mod tests {
                 &mut state,
                 5000.0,
             );
-            assert!(game.chart.notes[1].hit);
+            assert!(game.note_state(1).hit);
             assert_eq!((game.perfect, game.miss), (3, 1));
         });
     }
@@ -1118,19 +2161,10 @@ mod tests {
             .for_each(|code| {
                 let mut game = ready_game();
                 let mut state = LoopState::new(Vec::new());
-                let bank = SampleBank::silent();
-                let (sinks, mut outputs): (Vec<_>, Vec<_>) = (0..2)
-                    .map(|_| {
-                        let (sink, mut output) = rodio::Player::new();
-                        sink.append(rodio::buffer::SamplesBuffer::new(
-                            rodio::nz!(1),
-                            rodio::nz!(44_100),
-                            vec![0.5; 44_100 * 60],
-                        ));
-                        assert_eq!(output.next(), Some(0.5));
-                        (sink, output)
-                    })
-                    .unzip();
+                let (bank, mut output) = audio::playback_test_bank();
+                assert!(bank.start_sound(2, 1.0).is_some());
+                assert!(bank.start_hit(0, None, true, 1.0).is_some());
+                assert!(output.by_ref().take(2048).any(|sample| sample != 0.0));
                 assert!(handle_key(
                     code,
                     KeyEventKind::Press,
@@ -1142,11 +2176,8 @@ mod tests {
                 ));
                 assert!(state.quit);
 
-                after_playback((bank, sinks), || {
-                    outputs.iter_mut().for_each(|output| {
-                        assert!(output.by_ref().skip(1000).take(100).all(|s| s == 0.0));
-                        assert!(output.by_ref().take(100).all(|s| s == 0.0));
-                    });
+                after_playback(bank, || {
+                    assert!(output.skip(1000).take(100).all(|sample| sample == 0.0));
                 });
             });
     }
@@ -1172,12 +2203,13 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_q_uppercase_or_lowercase_both_quit() {
-        for code in [KeyCode::Char('q'), KeyCode::Char('Q')] {
+    fn quit_keys_work_while_paused() {
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('Q')] {
             let mut g = ready_game();
             let mut s = LoopState::new(Vec::new());
             let bank = SampleBank::silent();
-            let start = Instant::now();
+            let now = s.update_size(&bank, &mut g, 16.0, 1, 1);
+            assert!(s.paused);
             let handled = handle_key(
                 code,
                 KeyEventKind::Press,
@@ -1185,7 +2217,7 @@ mod tests {
                 &bank,
                 &opts(false),
                 &mut s,
-                elapsed_ms(start),
+                now,
             );
             assert!(handled);
             assert!(s.quit);
@@ -1233,6 +2265,111 @@ mod tests {
         assert!(!handled, "note hits should not exit the loop");
         assert_eq!(g.perfect, 1);
         assert_eq!(g.combo, 1);
+    }
+
+    #[test]
+    fn lane_press_applies_only_misses_strictly_past_the_deadline() {
+        for (now, misses, combo) in [(1160.0, 0, 2), (1162.0, 1, 1)] {
+            let notes = [(800.0, 0), (1000.0, 0), (1165.0, 1)].map(|(time_ms, lane)| Note {
+                time_ms,
+                lane,
+                ..Note::default()
+            });
+            let mut game = Game::new(base_chart(4, notes.to_vec()));
+            let mut state = LoopState::new(Vec::new());
+            let bank = SampleBank::silent();
+            let options = PlayOptions {
+                countdown_ms: 0.0,
+                ..opts(false)
+            };
+            game.hit(0, 800.0);
+            game.check_misses(1158.0);
+            let score = game.score;
+            handle_key(
+                KeyCode::Char('d'),
+                KeyEventKind::Press,
+                &mut game,
+                &bank,
+                &options,
+                &mut state,
+                now,
+            );
+            assert_eq!((game.perfect, game.miss, game.combo), (2, misses, combo));
+            assert_eq!(game.score - score, game::Judgment::Perfect.points() + combo);
+        }
+    }
+
+    #[test]
+    fn printable_key_repeat_does_not_hit_and_release_judges_charge_tail() {
+        for (key, lane) in [('s', 0), (' ', 3)] {
+            for (release_ms, expected) in [(4000.0, (1, 0, 1)), (5060.0, (1, 1, 0))] {
+                let note = Note {
+                    time_ms: 3000.0,
+                    end_ms: Some(5000.0),
+                    lane,
+                    ..Note::default()
+                };
+                let mut game = Game::new(base_chart(7, vec![note]));
+                let mut state = LoopState::new(Vec::new());
+                let bank = SampleBank::silent();
+                let options = opts(false);
+                let mut send = |game: &mut Game, kind, now| {
+                    handle_key(
+                        KeyCode::Char(key),
+                        kind,
+                        game,
+                        &bank,
+                        &options,
+                        &mut state,
+                        now,
+                    );
+                };
+
+                send(&mut game, KeyEventKind::Repeat, 3000.0);
+                assert_eq!(game.perfect, 0);
+                send(&mut game, KeyEventKind::Press, 3000.0);
+                send(&mut game, KeyEventKind::Release, release_ms);
+                assert_eq!((game.perfect, game.great, game.miss), expected);
+                game.check_misses(5200.0);
+                assert_eq!((game.perfect, game.great, game.miss), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn lane_release_applies_overdue_charge_note_tail_once() {
+        let note = Note {
+            time_ms: 3000.0,
+            end_ms: Some(5000.0),
+            ..Note::default()
+        };
+        let mut game = Game::new(base_chart(4, vec![note]));
+        let mut state = LoopState::new(Vec::new());
+        let bank = SampleBank::silent();
+        let options = opts(false);
+        handle_key(
+            KeyCode::Char('s'),
+            KeyEventKind::Press,
+            &mut game,
+            &bank,
+            &options,
+            &mut state,
+            3000.0,
+        );
+        game.check_misses(5160.0);
+        assert_eq!(game.perfect, 1);
+        handle_key(
+            KeyCode::Char('s'),
+            KeyEventKind::Release,
+            &mut game,
+            &bank,
+            &options,
+            &mut state,
+            5162.0,
+        );
+        game.check_misses(5170.0);
+        assert_eq!((game.perfect, game.miss, game.combo), (2, 0, 2));
+        assert!(game.note_state(0).hit);
     }
 
     #[test]
@@ -1288,6 +2425,140 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn interrupted_attempt_reports_feedback_even_without_a_chart_identity() {
+        let game = game::Game::new(chart::built_in(120.0, 0.0));
+        assert_eq!(
+            save_result(None, &game, false, None),
+            "Interrupted: not saved"
+        );
+    }
+
+    #[test]
+    fn result_redraws_at_each_size_until_a_key_press() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        let game = game::Game::new(chart::built_in(120.0, 0.0));
+        let mut events = [
+            Event::Resize(80, 24),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            Event::Resize(29, 5),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Resize(80, 24),
+        ]
+        .into_iter();
+        let mut frames = Vec::new();
+        let action = wait_for_result_action(
+            (80, 5),
+            || Ok(events.next().expect("expected a dismissal key press")),
+            |cols, rows| {
+                let mut frame = Vec::new();
+                render::draw_result_content(
+                    &mut frame,
+                    &game,
+                    cols,
+                    rows,
+                    "Interrupted",
+                    ResultDestination::Selector,
+                )?;
+                frames.push(String::from_utf8(frame)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(action, ResultAction::Dismiss);
+        assert_eq!(frames.len(), 3);
+        assert!(!frames[0].contains("score"));
+        assert!(frames[1].contains("score"));
+        assert!(!frames[2].contains("score"));
+        assert!(frames[2].contains("R: retry / other: selector"));
+        assert_eq!(events.next(), Some(Event::Resize(80, 24)));
+    }
+
+    #[test]
+    fn retry_requires_a_press_and_accepts_either_case() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        for key in ['r', 'R'] {
+            let mut kinds = [
+                KeyEventKind::Release,
+                KeyEventKind::Repeat,
+                KeyEventKind::Press,
+            ]
+            .into_iter();
+            let action = wait_for_result_action(
+                (80, 24),
+                || {
+                    let kind = kinds.next().expect("expected a retry key press");
+                    Ok(Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Char(key),
+                        KeyModifiers::NONE,
+                        kind,
+                    )))
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(action, ResultAction::Retry);
+            assert_eq!(kinds.next(), None);
+        }
+    }
+
+    #[test]
+    fn contended_save_displays_unsaved_result_and_accepts_dismissal() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("results.json");
+        let original = br#"{"records":{}}"#;
+        std::fs::write(&path, original).unwrap();
+        let lock = std::fs::File::create(path.with_added_extension("lock")).unwrap();
+        lock.lock().unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker = thread::spawn(move || {
+            let mut game = game::Game::new(chart::built_in(120.0, 0.0));
+            game.completed = true;
+            let id = crate::results::Identity::built_in(120.0);
+            let status = persist_result(&worker_path, &id, &game, false, None);
+            let mut frame = Vec::new();
+            let action = wait_for_result_action(
+                (80, 24),
+                || Ok(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+                |cols, rows| {
+                    render::draw_result_content(
+                        &mut frame,
+                        &game,
+                        cols,
+                        rows,
+                        &status,
+                        ResultDestination::Selector,
+                    )
+                },
+            )
+            .unwrap();
+            sender.send((action, frame)).unwrap();
+        });
+        // The worker's own lock wait can take as long as results::LOCK_WAIT_LIMIT (10s)
+        // before it gives up and reports the result as unsaved, so this needs headroom
+        // beyond that limit.
+        let result = receiver.recv_timeout(Duration::from_secs(15));
+        drop(lock);
+        worker.join().unwrap();
+
+        let (action, frame) = result.expect("result screen should respond while the lock is held");
+        assert_eq!(action, ResultAction::Dismiss);
+        assert!(String::from_utf8(frame).unwrap().contains("result unsaved"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
     fn storage_failures_are_non_fatal_and_corrupt_records_are_preserved() {
         let dir =
             std::env::temp_dir().join(format!("tapline-runtime-results-{}", std::process::id()));
@@ -1295,16 +2566,22 @@ mod result_tests {
         let path = dir.join("results.json");
         let id = crate::results::Identity::built_in(120.0);
         let mut game = game::Game::new(chart::built_in(120.0, 0.0));
-        assert!(persist_result(&path, &id, &game, false).contains("Interrupted"));
-        assert!(!path.exists());
         game.completed = true;
         std::fs::write(&path, "corrupt").unwrap();
-        assert!(persist_result(&path, &id, &game, false).contains("cannot read"));
+        assert!(persist_result(&path, &id, &game, false, None).contains("Cannot read"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
         let blocked = path.join("results.json");
-        assert!(persist_result(&blocked, &id, &game, false).contains("unavailable"));
+        let status = persist_result(&blocked, &id, &game, false, None);
+        assert!(
+            status == "Cannot read saved results" || status.starts_with("Storage error:"),
+            "unexpected result status: {status}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
         std::fs::remove_file(&path).unwrap();
-        assert!(persist_result(&path, &id, &game, false).contains("First completed"));
+        game.score = 100;
+        assert!(persist_result(&path, &id, &game, false, None).contains("First completed"));
+        game.score = 200;
+        assert!(persist_result(&path, &id, &game, false, None).contains("score +100"));
         assert!(crate::results::Store::load(&path)
             .unwrap()
             .get(&id)
@@ -1312,3 +2589,6 @@ mod result_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod video_tests;

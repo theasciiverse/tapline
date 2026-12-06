@@ -50,6 +50,18 @@ fn metadata_matches_gameplay_for_every_supported_mode() {
         with_chart(&data, |path| {
             let meta = read_meta(path).unwrap();
             let chart = load(path, 0.0).unwrap();
+            assert_eq!(chart.lanes.len(), chart.lane_count);
+            chart.lanes.iter().enumerate().for_each(|(index, lane)| {
+                assert_eq!(lane.role, crate::chart::LaneRole::Key);
+                assert_eq!(
+                    lane.player,
+                    if chart.lane_count == 14 && index >= 7 {
+                        crate::chart::Player::Two
+                    } else {
+                        crate::chart::Player::One
+                    }
+                );
+            });
             assert_eq!(
                 (
                     meta.title,
@@ -113,6 +125,55 @@ fn metadata_never_builds_channels_or_resolves_assets_as_content_grows() {
 }
 
 #[test]
+fn channel_pulse_groups_preserve_slices_and_events() {
+    let mut data = base();
+    data["info"]["init_bpm"] = json!(125);
+    data["bpm_events"] = json!([{"y":240,"bpm":250}]);
+    data["stop_events"] = json!([{"y":240,"duration":120}]);
+    data["sound_channels"] = json!([
+        {"name":"empty.wav","notes":[]},
+        {"name":"missing.wav","notes":[
+            {"x":3,"y":720,"c":true},
+            {"x":1,"y":120,"c":true},
+            {"x":0,"y":240,"c":true},
+            {"x":2,"y":120,"c":true},
+            {"x":0,"y":480},
+            {"x":0,"y":120,"c":true},
+            {"x":0,"y":480,"c":true}
+        ]}
+    ]);
+    with_chart(&data, |path| {
+        let chart = load(path, 100.0).unwrap();
+        let slices = [
+            (0.0, Some(240.0)),
+            (240.0, Some(360.0)),
+            (0.0, Some(240.0)),
+            (240.0, None),
+        ];
+        assert_eq!(chart.sample_slices.len(), slices.len());
+        for (id, (start, duration)) in slices.into_iter().enumerate() {
+            let slice = &chart.sample_slices[&(id as u32)];
+            assert_eq!((slice.start_ms, slice.duration_ms), (start, duration));
+        }
+        let notes: Vec<_> = chart
+            .notes
+            .iter()
+            .map(|n| (n.time_ms, n.lane, n.keysound))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (340.0, 0, Some(0)),
+                (340.0, 1, Some(0)),
+                (1180.0, 2, Some(3))
+            ]
+        );
+        let bgm: Vec<_> = chart.bgm.iter().map(|e| (e.time_ms, e.keysound)).collect();
+        assert_eq!(bgm, [(580.0, 1), (940.0, 2)]);
+    });
+}
+
+#[test]
 fn metadata_rejects_invalid_format_mode_and_timing() {
     let mut variants = vec![base(); 5];
     variants[0]["version"] = json!("0.21.0");
@@ -129,27 +190,70 @@ fn metadata_rejects_invalid_format_mode_and_timing() {
 }
 
 #[test]
-fn gameplay_asset_and_layer_validation_is_deferred_until_selection() {
+fn event_timing_overflow_is_rejected_before_building_channels_or_resolving_assets() {
+    let mut background = base();
+    background["info"]["init_bpm"] = json!(1e-300);
+    background["info"]["resolution"] = json!(240);
+    background["sound_channels"] = json!([{"name":"tone.wav","notes":[
+        {"x":0,"y":1_000_000_000}
+    ]}]);
+
+    let mut long_note = base();
+    long_note["info"]["init_bpm"] = json!(6e-297);
+    long_note["sound_channels"] = json!([{"name":"tone.wav","notes":[
+        {"x":1,"y":4_000_000_000_u32,"l":1_000_000_000}
+    ]}]);
+    let mut head_only = long_note.clone();
+    head_only["sound_channels"][0]["notes"][0]["l"] = json!(0);
+    with_chart(&head_only, |path| assert!(read_meta(path).is_ok()));
+
+    let mut variants = vec![background, long_note];
+    for layer in ["bga_events", "layer_events", "poor_events"] {
+        let mut data = base();
+        data["info"]["init_bpm"] = json!(1e-300);
+        data["bga"] = json!({(layer): [{"y":1_000_000_000,"id":1}]});
+        variants.push(data);
+    }
+    for data in variants {
+        with_chart(&data, |path| {
+            CHANNEL_BUILDS.set(0);
+            ASSET_RESOLUTIONS.set(0);
+            assert_eq!(
+                read_meta(path).unwrap_err().to_string(),
+                "Event timing overflow"
+            );
+            assert!(crate::select::SelectorState::default()
+                .scan(path.parent().unwrap())
+                .is_empty());
+            assert_eq!(
+                load(path, 0.0).err().unwrap().to_string(),
+                "Event timing overflow"
+            );
+            assert_eq!(CHANNEL_BUILDS.get(), 0);
+            assert_eq!(ASSET_RESOLUTIONS.get(), 0);
+        });
+    }
+}
+
+#[test]
+fn metadata_and_gameplay_reject_mismatched_layers_before_building_channels() {
     let mut data = base();
-    data["sound_channels"] = json!([{"name":"../outside.wav","notes":[]}]);
-    with_chart(&data, |path| {
-        assert!(read_meta(path).is_ok());
-        assert!(load(path, 0.0)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("Invalid asset path"));
-    });
     data["sound_channels"] = json!([{"name":"missing.wav","notes":[
         {"x":1,"y":0}, {"x":1,"y":0,"l":240}
     ]}]);
     with_chart(&data, |path| {
-        assert!(read_meta(path).is_ok());
-        assert!(load(path, 0.0)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("unequal lengths"));
+        CHANNEL_BUILDS.set(0);
+        ASSET_RESOLUTIONS.set(0);
+        assert_eq!(
+            read_meta(path).unwrap_err().to_string(),
+            "Layered notes have unequal lengths"
+        );
+        assert_eq!(
+            load(path, 0.0).err().unwrap().to_string(),
+            "Layered notes have unequal lengths"
+        );
+        assert_eq!(CHANNEL_BUILDS.get(), 0);
+        assert_eq!(ASSET_RESOLUTIONS.get(), 0);
     });
 }
 
@@ -198,13 +302,33 @@ fn audio_resolves_directory_filename_and_fallback_extension_case() {
             std::fs::create_dir(dir.join("sub")).unwrap();
             std::fs::write(dir.join(actual), []).unwrap();
             let chart = load(path, 0.0).unwrap();
-            assert_eq!(chart.wav_paths[&0], dir.join(actual));
+            assert_eq!(chart.wav_paths[&0].as_ref(), dir.join(actual));
         });
     });
 }
 
 #[test]
-fn assets_preserve_exact_matches_fallback_order_and_missing_paths() {
+fn distinct_pulses_in_one_channel_share_the_resolved_audio_path() {
+    const PULSE_COUNT: u32 = 1024;
+    let notes: Vec<_> = (0..PULSE_COUNT).map(|y| json!({"x":1,"y":y})).collect();
+    let mut data = base();
+    data["sound_channels"] = json!([{"name":"tone.wav","notes":notes}]);
+    with_chart(&data, |path| {
+        let wav = path.with_file_name("tone.wav");
+        std::fs::write(&wav, []).unwrap();
+        let chart = load(path, 0.0).unwrap();
+        let shared = &chart.wav_paths[&0];
+        assert_eq!(shared.as_ref(), wav);
+        assert_eq!(chart.sample_slices.len(), PULSE_COUNT as usize);
+        assert_eq!(chart.wav_paths.len(), PULSE_COUNT as usize);
+        for id in chart.sample_slices.keys() {
+            assert!(Arc::ptr_eq(shared, &chart.wav_paths[id]), "slice {id}");
+        }
+    });
+}
+
+#[test]
+fn assets_preserve_exact_matches_and_fallback_order_and_omit_missing_paths() {
     let mut data = base();
     data["sound_channels"] = json!([{"name":"kick.OGG","notes":[{"x":1,"y":0}]}]);
     data["bga"] = json!({"bga_header":[{"id":1,"name":"Cover.png"}]});
@@ -218,13 +342,16 @@ fn assets_preserve_exact_matches_fallback_order_and_missing_paths() {
             std::fs::write(dir.join("cover.png"), []).unwrap();
         }
         let chart = load(path, 0.0).unwrap();
-        assert_eq!(chart.wav_paths[&0], dir.join("kick.OGG"));
+        assert_eq!(chart.wav_paths[&0].as_ref(), dir.join("kick.OGG"));
         assert_eq!(chart.bmp_paths[&1], dir.join("Cover.png"));
         std::fs::remove_file(dir.join("kick.OGG")).unwrap();
         if dir.join("kick.ogg").exists() {
             std::fs::remove_file(dir.join("kick.ogg")).unwrap();
         }
-        assert_eq!(load(path, 0.0).unwrap().wav_paths[&0], dir.join("kick.wav"));
+        assert_eq!(
+            load(path, 0.0).unwrap().wav_paths[&0].as_ref(),
+            dir.join("kick.wav")
+        );
         std::fs::remove_file(dir.join("kick.wav")).unwrap();
         std::fs::remove_file(dir.join("kick.mp3")).unwrap();
         std::fs::remove_file(dir.join("Cover.png")).unwrap();
@@ -232,13 +359,14 @@ fn assets_preserve_exact_matches_fallback_order_and_missing_paths() {
             std::fs::remove_file(dir.join("cover.png")).unwrap();
         }
         let chart = load(path, 0.0).unwrap();
-        assert_eq!(chart.wav_paths[&0], dir.join("kick.OGG"));
-        assert_eq!(chart.bmp_paths[&1], dir.join("Cover.png"));
+        assert!(chart.wav_paths.is_empty());
+        assert!(chart.bmp_paths.is_empty());
+        assert_eq!(chart.notes[0].keysound, Some(0));
     });
 }
 
 #[test]
-fn audio_and_bga_reject_invalid_paths_before_resolution() {
+fn audio_and_bga_treat_invalid_paths_as_missing() {
     [
         "../outside.wav",
         "SUB\\..\\outside.wav",
@@ -253,14 +381,12 @@ fn audio_and_bga_reject_invalid_paths_before_resolution() {
             data[kind] = if *kind == "bga" {
                 json!({"bga_header":[{"id":1,"name":name}]})
             } else {
-                json!([{"name":name,"notes":[]}])
+                json!([{"name":name,"notes":[{"x":1,"y":0}]}])
             };
             with_chart(&data, |path| {
-                assert!(load(path, 0.0)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("Invalid asset path"));
+                let chart = load(path, 0.0).unwrap();
+                assert!(chart.wav_paths.is_empty());
+                assert!(chart.bmp_paths.is_empty());
             });
         });
     });

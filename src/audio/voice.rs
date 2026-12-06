@@ -1,16 +1,31 @@
 use rodio::Source;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// Handle that cuts off the voice it was created with.
-#[derive(Default)]
-pub(crate) struct VoiceHandle(Arc<AtomicBool>);
+pub(crate) struct VoiceHandle(Weak<AtomicBool>);
 
 impl VoiceHandle {
     pub(crate) fn stop(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        if let Some(stopped) = self.0.upgrade() {
+            stopped.store(true, Ordering::Relaxed);
+        }
     }
+
+    pub(crate) fn is_live(&self) -> bool {
+        #[cfg(test)]
+        LIVENESS_CHECKS.with(|count| count.set(count.get() + 1));
+        self.0.strong_count() > 0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Per-thread count of `is_live` calls, reset and inspected by tests that
+    // verify cleanup cost stays bounded instead of rescanning every live
+    // handle. Thread-local so it stays accurate when tests run in parallel.
+    pub(crate) static LIVENESS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A source that ends as soon as its handle is stopped or its samples run
@@ -21,8 +36,8 @@ pub(crate) struct Voice<S> {
 }
 
 pub(crate) fn voice<S: Source<Item = f32>>(inner: S) -> (Voice<S>, VoiceHandle) {
-    let handle = VoiceHandle::default();
-    let stopped = Arc::clone(&handle.0);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let handle = VoiceHandle(Arc::downgrade(&stopped));
     (Voice { inner, stopped }, handle)
 }
 

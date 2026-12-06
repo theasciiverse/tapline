@@ -49,17 +49,45 @@ Chain hits for combo, chase accuracy, panic-quit with Esc.
               keys S D F SPACE J K L  ·  quit Esc / Q
 ```
 
+## Features
+
+- Play BMS, PMS, and bmson charts with keysounds, background music, and
+  terminal-rendered artwork.
+- Search charts by title, subtitle, or artist, filter by lane count, and hear
+  previews when the chart provides one.
+- Practice with the built-in four-lane chart at an adjustable tempo.
+- Shuffle (`--modifier random`) or reverse (`--modifier mirror`) each
+  player's key lanes for replay value on memorized charts.
+- Track local personal bests for score, accuracy, max combo, and clears.
+
 ## Install
 
-From source:
+Build from source with Git and a stable Rust toolchain with Cargo. On Ubuntu
+or Debian, install `libasound2-dev` before building. See
+[Getting started](docs/getting-started.md) for the prerequisite commands.
 
 ```sh
-cargo install --path .
+git clone https://github.com/unhappychoice/tapline.git
+cd tapline
+cargo install --locked --path .
 ```
+
+## Quick start
+
+```sh
+tapline --built-in
+```
+
+After the countdown, press `S`, `D`, `K`, and `L` as notes in the four
+lanes cross the judgment line. Finish the chart to see your score and accuracy,
+then press `R` to retry or any other key to exit.
+
+For build prerequisites and a first-play walkthrough, see
+[Getting started](docs/getting-started.md).
 
 ## Play
 
-For a source installation and first-play walkthrough, see [Getting started](docs/getting-started.md).
+For all options, defaults, and selection priority, see the [CLI reference](docs/cli-reference.md).
 
 ```sh
 tapline                                # open the chart selector (see "Song discovery")
@@ -70,18 +98,27 @@ tapline --built-in --bpm 160           # play the built-in practice chart
 tapline --file song.bms --autoplay     # watch a chart play itself
 ```
 
-Charts with `#PREVIEW` loop their preview audio while selected. Moving to another
-chart or leaving the selector stops playback. Use `--no-audio` to disable it.
+Charts with a BMS `#PREVIEW` or bmson `info.preview_music` file loop their preview
+audio while selected. Charts that share a preview file keep it playing when you
+move between them. Selecting a chart without a preview or leaving the selector
+stops playback. Use `--no-audio` to disable it.
 
 Inside the selector: `↑ ↓` / `j k` to move, `PageUp` / `PageDown` to page,
 `Home` / `End` (or `g` / `G`) to jump, `Enter` to play, `Esc` / `q` to quit.
 Press `/` to edit a live, case-insensitive search across title, subtitle, and
 artist. Type to search, `Backspace` to delete, and `Enter` / `Esc` to finish
 editing without starting a chart or quitting. Press `l` outside search editing
-to cycle through the collection's lane counts and back to all lanes; `c` clears
-both conditions. The selector shows the active conditions and matching count.
-Empty results stop preview playback and cannot be played. Search and lane
+to cycle through the collection's lane counts and back to all lanes, and `v`
+to cycle the clear-status filter (all → cleared → uncleared/unplayed → all,
+based on each chart's personal-best record); `c` clears all three conditions.
+The selector shows the active conditions and matching count. Empty results
+stop preview playback and cannot be played. Search, lane, and clear-status
 conditions persist when returning from play within the same session.
+
+Gameplay requires at least `7 × lane count + 1` columns and 13 rows (99×13
+for 14 lanes). If the terminal is too small, a size notice replaces the field.
+Chart time, judgments, and audio pause until the terminal fits again; Esc / Q
+still quits while paused.
 
 ### Fixing audio delay
 
@@ -99,6 +136,25 @@ locked to what you see. `--audio-lead-ms` shifts every scheduled sound
 (BGM + auto keysounds) that many milliseconds earlier — start around
 `50–120` on WSL2 and tune by ear.
 
+### Play modifiers
+
+`--modifier random` shuffles each player's key lanes once per play;
+`--modifier mirror` reverses them. `--modifier off` (the default) keeps the
+chart's original layout. Physical key bindings and scratch lanes stay fixed,
+and notes stay on their own side in double play. With manual keysounds,
+a judged hit plays the remapped visible note's sound. Empty presses use
+assignments from the remapped visible and invisible note events in that lane.
+Retrying with `R` keeps the same shuffle. Returning to the selector and
+loading a chart again draws a new one.
+The active modifier appears in the HUD next to BPM and lane count. Set
+`TAPLINE_MODIFIER_SEED` to the same unsigned 64-bit integer to reproduce a
+RANDOM shuffle.
+
+```sh
+tapline --file song.bms --modifier random
+tapline --file song.bms --modifier mirror
+```
+
 ## Song discovery
 
 Without `--file` or `--built-in`, tapline lists the charts in
@@ -108,10 +164,11 @@ Without `--file` or `--built-in`, tapline lists the charts in
 2. `songs` in your state folder (your own charts; see "Personal bests"
    for where that is)
 3. the first of `./songs`, `./tests/fixtures` and `~/.tapline/songs`
-   that exists
+   (`%USERPROFILE%\.tapline\songs` on Windows) that exists
 
-If nothing is found, the built-in practice chart plays. Scanning is recursive
-(up to 5 levels deep) and picks up `.bms`, `.bml`, `.bme`, `.pms`, `.bmson`.
+If the initial scan finds no playable charts, the built-in practice chart
+plays. Scanning is recursive (up to 5 levels deep) and picks up `.bms`, `.bml`,
+`.bme`, `.pms`, `.bmson`.
 
 ## Bundled sample charts
 
@@ -146,16 +203,23 @@ case-insensitive base 36; `#BASE 62` enables case-sensitive base-62 IDs.
 | channels      | `01` (BGM auto-play), `02` (measure-length change), `03`/`08` (BPM change), `04`/`06`/`07` (BGA base/poor/overlay), `0A` (second BGA overlay), `0B–0E` (BGA opacity), `A1–A4` (BGA transparent color), `A5` (key-bound BGA), `09` (STOP), `SC` (scroll factor), `SP` (spacing factor), `97`/`98` (BGM/keysound volume), `99` (song text), `A0` (judgment-width change), `11–19` (P1 visible notes), `21–29` (P2 visible notes), `31–39` / `41–49` (P1/P2 invisible keysound changes), `51–59` (P1 long notes), `61–69` (P2 long notes), `D1–D9` (P1 landmines), `E1–E9` (P2 landmines) |
 | lane modes    | 4K, 5K (`11–15`), 7K (`11–15 + 18/19`), 9K PMS (`.pms`: `11–15 + 22–25`); 10K, 14K, and asymmetric double-play (`#PLAYER 3` or playable P2 channels); scratch (`16` / `26`) adds a lane on each populated side |
 | audio formats | WAV / OGG / MP3 (extension fallback on lookup)              |
-| polyphony     | multiple `#00101` lines mix concurrently                    |
+| polyphony     | Overlapping BGM events (for example, from multiple `#00101` lines) mix when they use distinct WAV IDs. Retriggering the same WAV ID restarts its voice from the beginning. |
 | control flow  | `#RANDOM`, `#SETRANDOM`, `#ENDRANDOM`, `#IF`, `#ELSEIF`, `#ELSE`, `#ENDIF`, `#SWITCH`, `#SETSWITCH`, `#CASE`, `#SKIP`, `#DEF`, `#ENDSW` (nesting and switch fallthrough supported) |
 
 PMS mode is selected by the `.pms` extension (case-insensitive) and always uses
 nine lanes. Long notes (`51–55 + 62–65`) and landmines (`D1–D5 + E2–E5`)
 follow the same button order as visible notes.
 
-`#RANDOM` branches are drawn afresh for each play. The selector and chart loader
-share the same draw so displayed metadata matches gameplay. Set
-`TAPLINE_RANDOM_SEED` to an unsigned 64-bit integer for reproducible branches.
+On each visit, the selector draws `#RANDOM` branches while scanning charts,
+before displaying the list. Returning to the selector can therefore change
+branch-dependent metadata such as titles and BPM. Moving the highlight uses
+the entries from the current scan. Pressing Enter loads the chart with the
+entry's seed, so gameplay uses the same branch as the displayed metadata.
+
+With `--file`, tapline draws the branches when it opens the chart. In either
+mode, retrying uses the same loaded chart and branch. Set
+`TAPLINE_RANDOM_SEED` to the same unsigned 64-bit integer to reproduce the
+draw for an unchanged chart across selector visits and direct opens.
 
 Song text from `#TEXTxx` (or `#SONGxx`) appears at the top of the HUD when
 channel `99` triggers its object ID (base 36 by default, or base 62 with `#BASE 62`). It remains until the next defined text
@@ -172,8 +236,8 @@ Scratch channels `16/26`, `56/66` (long notes), and `D6/E6` (landmines)
 are playable. Free-zone / pedal channels `17/27` and their long-note /
 landmine counterparts are ignored. Scratch is the last lane on each side.
 Channel-based inference uses populated channels; empty channels do not count.
-Asymmetric DP uses the layout for its total lane count, including the scratch
-layouts in the Keys section for totals of 8, 12, or 16 and the PMS layout for 9 lanes.
+Each side keeps its own ordinary-key width and optional scratch lane. Bindings
+and scratch styling follow those roles and player boundaries, including asymmetric DP.
 
 `#VOLWAV` scales sample and synth playback by a percentage (default 100).
 Channels `97` (BGM) and `98` (keysounds) set independent volume multipliers
@@ -181,8 +245,16 @@ for sounds triggered at or after each event: hexadecimal `01`–`FF`, with
 `FF` at full volume and `00` leaving the volume unchanged. These multipliers
 combine with `#VOLWAV`; already playing sounds retain their starting gain.
 
-Invisible notes update the lane keysound for empty presses without being drawn,
-judged, counted as notes, or played automatically.
+In manual audio mode, the first visible or invisible keysound event on each
+lane sets the sound for empty presses from the start of the chart. Later
+assignments take effect at their event timestamps. Invisible notes change the
+assigned sound without triggering playback. They are also hidden and excluded
+from judgments and note counts.
+
+For example, with `#BPM 60`, `#00131:02`, and `#00211:01`, an empty press in
+the first lane at 1,000 ms plays keysound `02` because the invisible `31` event
+at 4,000 ms is the lane's first keysound event. The visible `11` event changes
+the assignment to `01` at 8,000 ms.
 
 ### BGA
 
@@ -226,8 +298,10 @@ channel `16`/`26` and their long-note/landmine equivalents.
 
 PMS uses the full 9K playback layout. 10K makes all five keys on each side playable,
 and sparse undeclared `.bms`/`.bml`
-charts retain the legacy 4K fallback. `.bme` DP charts reserve all seven P1
-lanes and place P2 notes in lanes 7–13, including sparse DP charts.
+charts retain the legacy 4K fallback. In `.bme` DP charts, including sparse charts,
+P2 starts after all seven P1 key lanes and the optional P1 scratch lane.
+The zero-based indices for P2's ordinary key lanes are 7–13 without P1 scratch
+and 8–14 with P1 scratch.
 
 ### Long notes and landmines
 
@@ -317,10 +391,19 @@ Quitting early always results in FAILED. Results wait for all pending judgments,
 including rank-dependent misses and held long-note endings. Displayed percentages
 are truncated to one decimal place so values below 80% never display as 80.0%.
 
-PERFECT and GREAT recover `#TOTAL / note count` percentage points; GOOD
-recovers half that amount. Each MISS subtracts
-6 percentage points. Missing, non-finite, or non-positive `#TOTAL` defaults
-to 260. Long-note starts and ends each count as one note because both are
+PERFECT and GREAT recover gauge percentage points according to the chart format.
+The formulas give the recovery before clamping.
+
+- **BMS** uses `#TOTAL / note count`. Missing, non-finite, or non-positive `#TOTAL`
+  defaults to 260.
+- **bmson** uses `(260 / note count) × (abs(info.total) / 100)`. Missing or null
+  `info.total` defaults to 100 (a multiplier of 1). Zero disables recovery,
+  and negative values use their absolute value. For ten tap notes with
+  `info.total: 50`, a PERFECT recovers `(260 / 10) × (50 / 100) = 13`
+  percentage points.
+
+GOOD recovers half the corresponding amount. Each MISS subtracts 6 percentage
+points. Long-note starts and ends each count as one note because both are
 judged separately; mines and background sounds do not count toward recovery.
 An empty chart has no recovery. Mines subtract half their base-36 damage
 value in percentage points. Other gauge types are not implemented yet.
@@ -330,8 +413,8 @@ value in percentage points. Other gauge types are not implemented yet.
 DJMax-style layout. In 5K the center lane accepts either `F` or `J` — press
 whichever finger is closer.
 
-| lanes | keys                    | notes                             |
-| ----- | ----------------------- | --------------------------------- |
+| layout / lanes | keys                    | notes                             |
+| -------------- | ----------------------- | --------------------------------- |
 | 4     | `S D       K L`               | outer 2+2, index fingers rest     |
 | 5     | `S D  F/J  K L`               | center lane bound to both F and J |
 | 7     | `S D  F SPACE J  K L`         | spacebar is the center            |
@@ -339,12 +422,50 @@ whichever finger is closer.
 | 8     | `S D F SPACE J K L A/;` | 7K plus scratch on either A or ; |
 | 12    | `S D F/J K L A / Z X C V B ;` | 5K+scratch per side; P1 scratch uses A, P2 uses ; |
 | 16    | `S D F SPACE J K L A / Z X C V B N M ;` | 7K+scratch per side; P1 scratch uses A, P2 uses ; |
-| 9     | `A S D F SPACE J K L ;`        | PMS buttons 1–9; spacebar is the center |
+| PMS (9 buttons) | `A S D F SPACE J K L ;` | spacebar is the center |
+| 9 (4+5 BMS DP) | `S D K L / Z X C N M` | four P1 keys and five P2 keys |
 | 10    | `S D F K L / Z X C N M` | five keys per side |
-| 11, 13, 15 | first N keys of `S D F SPACE J K L Z X C V B N M , A` | asymmetric DP |
+| asymmetric DP | P1: `S D K L` (4K), `S D F K L` (5K), or `S D F SPACE J K L` (7K); P2: `Z X N M` (4K), `Z X C N M` (5K), or `Z X C V B N M` (7K) | each side keeps its own width; scratch uses A for P1 and ; for P2 (5K with scratch uses F/J for the P1 center and `Z X C V B` for P2) |
 | 14    | `S D F SPACE J K L / Z X C V B N M` | 7K SP layout on the home row for P1, ZXCVBNM below for P2 |
 
+A 4+5 BMS double-play chart has nine lanes and uses `S D K L / Z X C N M`.
+Nine-button PMS uses the bindings in the PMS row.
+
+### Custom gameplay keys
+
+Pass a local JSON file with `tapline --keymap keys.json`. Tapline reads it
+once at startup and applies the matching entry to each chart you play,
+including charts opened from the selector. Layouts omitted from the file
+use the default bindings above.
+
+```json
+[
+  { "layout": "KKKKK", "keys": ["a", "s", "df", "j", "k"] },
+  { "layout": "KKKKKS", "keys": ["a", "s", "d", "j", "k", "z;"] },
+  {
+    "layout": "KKKKKS/KKKKKKK",
+    "keys": ["a", "s", "d", "j", "k", "z;", "1", "2", "3", "4", "5", "6", " "]
+  }
+]
+```
+
+Each `K` is an ordinary lane and each `S` is a scratch lane, in chart order.
+For double play, `/` separates the first player's lanes from the second
+player's lanes. Supply one non-empty string per lane. Each character in
+a string is an alternative binding for that lane, so `"z;"` accepts either
+Z or semicolon. The lane label shows the first key if the aliases are too
+wide to fit together.
+
+Use printable ASCII characters, including a literal space (`" "`) for
+Space. Letters are case-insensitive. Each key may appear only once per
+layout, and Q and Esc are reserved for quitting. Invalid keymaps are
+reported before the game opens the terminal interface.
+
 ## Personal bests
+
+Press `R` on the result screen to retry the same chart with the same pattern
+and the configured countdown. Any other key returns to the selector or exits
+when playing directly.
 
 Completed plays save the best score, accuracy, max combo, and CLEAR achievement
 independently, along with the latest completed result. The result screen compares
@@ -357,9 +478,10 @@ Records are keyed by SHA-256 of the chart file contents and its format, so movin
 a chart preserves progress and editing it starts a new record. BMS random branches
 share bests; the latest result retains its random seed for reproduction with
 `TAPLINE_RANDOM_SEED`. Auto-keysound plays share records because note judgments
-still require input; the latest result records whether it was enabled. Built-in
-practice records are separate for each BPM. Countdown and audio settings do not
-split records.
+still require input; the latest result records whether it was enabled. RANDOM and
+MIRROR plays likewise share records with unmodified plays; the latest result
+records which modifier, if any, was active. Built-in practice records are
+separate for each BPM. Countdown and audio settings do not split records.
 
 Results are stored in `results.json` in your state folder:
 
@@ -375,7 +497,9 @@ used (`~/.local/share/tapline` on Linux) is copied over the first time.
 A session log: `RUST_LOG=debug tapline 2>tapline.log`. `TAPLINE_NO_AUDIO=1`
 keeps tapline from opening a sound device at all. No accounts or network service
 are used. Writes replace the file only after a complete temporary file is flushed.
-Use one running instance when saving progress to the same directory.
+When multiple instances save completed plays to the same directory, an exclusive
+lock lets one instance at a time read, merge, and replace `results.json`. This
+preserves records for different charts and keeps the best values for each chart.
 
 ## License
 

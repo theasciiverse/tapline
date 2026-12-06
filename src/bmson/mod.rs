@@ -4,11 +4,14 @@ mod model;
 mod timing;
 
 use crate::assets::AssetIndex;
+use crate::bga::{Extensions, OverlayTransparency};
 use crate::bms::ChartMeta;
-use crate::chart::{keys_for, BgaEvent, BgaLayer, BgmEvent, Chart, Note, SampleSlice};
+use crate::chart::{BgaEvent, BgaLayer, BgmEvent, Chart, Lane, SampleSlice};
+use crate::game::JudgmentWindows;
 use anyhow::{ensure, Context, Result};
 use model::{Bmson, SoundChannel};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use timing::Timeline;
 
 pub fn is_bmson(path: &Path) -> bool {
@@ -25,6 +28,12 @@ pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64) -> Result<C
     let timeline = Timeline::new(&data, lead_in_ms)?;
     let meta = metadata::convert(path, &data.info)?;
     let mode = data.info.mode_hint.as_deref().unwrap_or("beat-7k");
+    layers::validate(&data.sound_channels, meta.lane_count, mode)?;
+    let lanes = if meta.lane_count == 14 {
+        Lane::sides(7, Some(7), false, false)
+    } else {
+        Lane::ordinary(meta.lane_count)
+    };
     let mut chart = Chart {
         asset_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
         title: meta.title,
@@ -33,24 +42,39 @@ pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64) -> Result<C
         subartist: meta.subartist,
         genre: meta.genre,
         bpm: meta.bpm,
+        lead_in_ms,
+        gauge_recovery_multiplier: data.info.total.unwrap_or(100.0).abs() / 100.0,
         stagefile: data.info.eyecatch_image.clone().unwrap_or_default(),
         banner: meta.banner,
         playlevel: meta.playlevel,
         difficulty: meta.difficulty,
+        def_exrank: data
+            .info
+            .judge_rank
+            .filter(|&rank| JudgmentWindows::valid_percent(rank)),
         lane_count: meta.lane_count,
-        keys: keys_for(meta.lane_count),
+        keys: Lane::bindings(&lanes),
+        lanes,
+        scroll: timeline.scroll_events(),
+        bga_extensions: Extensions {
+            overlay_transparency: OverlayTransparency::ImageAlpha,
+            ..Extensions::default()
+        },
         ..Chart::default()
     };
     let dir = path.parent().unwrap_or(Path::new("."));
     let assets = AssetIndex::new(dir);
+    let mut playable = Vec::new();
     for channel in &data.sound_channels {
-        add_channel(&mut chart, channel, &timeline, dir, &assets, mode)?;
+        add_channel(&mut chart, &mut playable, channel, &timeline, &assets, mode)?;
     }
-    layers::merge(&mut chart)?;
+    layers::merge(&mut chart, playable, &timeline)?;
     for image in &data.bga.bga_header {
-        chart
-            .bmp_paths
-            .insert(image.id, asset_path(dir, &assets, &image.name, &[])?);
+        if let Some(path) = asset_path(&assets, &image.name, &[]) {
+            chart.bmp_paths.insert(image.id, path);
+        } else {
+            chart.bmp_paths.remove(&image.id);
+        }
     }
     for (events, layer) in [
         (&data.bga.bga_events, BgaLayer::Base),
@@ -66,26 +90,35 @@ pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64) -> Result<C
     chart.notes.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
     chart.bgm.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
     chart.bga.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
-    chart.duration_ms = chart
+    let last_event_ms = chart
         .notes
         .iter()
         .map(|n| n.end_ms.unwrap_or(n.time_ms))
         .chain(chart.bgm.iter().map(|e| e.time_ms))
         .chain(chart.bga.iter().map(|e| e.time_ms))
-        .fold(lead_in_ms, f64::max)
-        + 2500.0;
+        .fold(lead_in_ms, f64::max);
+    chart.trailing_stop_completion_ms = timeline.trailing_stop_end(last_event_ms);
+    chart.duration_ms =
+        (last_event_ms + 2500.0).max(chart.trailing_stop_completion_ms.unwrap_or(0.0));
     ensure!(chart.duration_ms.is_finite(), "Chart duration overflow");
     Ok(chart)
 }
 
 pub fn read_meta(path: &Path) -> Result<ChartMeta> {
-    read_meta_bytes(path, &crate::chart_file::read(path)?)
+    let (mut meta, preview) = parse_meta(path, &crate::chart_file::read(path)?)?;
+    meta.preview = crate::bms::resolve_preview(path, preview.as_deref());
+    Ok(meta)
 }
 
-pub(crate) fn read_meta_bytes(path: &Path, bytes: &[u8]) -> Result<ChartMeta> {
+pub(crate) fn parse_meta(path: &Path, bytes: &[u8]) -> Result<(ChartMeta, Option<String>)> {
+    #[cfg(test)]
+    crate::select::count_metadata_parse();
     let data = parse(path, bytes)?;
     Timeline::new(&data, 0.0)?;
-    metadata::convert(path, &data.info)
+    let meta = metadata::convert(path, &data.info)?;
+    let mode = data.info.mode_hint.as_deref().unwrap_or("beat-7k");
+    layers::validate(&data.sound_channels, meta.lane_count, mode)?;
+    Ok((meta, data.info.preview_music))
 }
 
 fn parse(path: &Path, bytes: &[u8]) -> Result<Bmson> {
@@ -101,43 +134,47 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Bmson> {
 
 fn add_channel(
     chart: &mut Chart,
+    playable: &mut Vec<layers::PlayableLayer>,
     channel: &SoundChannel,
     timeline: &Timeline,
-    dir: &Path,
     assets: &AssetIndex,
     mode: &str,
 ) -> Result<()> {
     #[cfg(test)]
     tests::CHANNEL_BUILDS.with(|count| count.set(count.get() + 1));
-    let path = asset_path(dir, assets, &channel.name, &["wav", "ogg", "mp3"])?;
+    let (path, fallbacks) = audio_paths(assets, &channel.name);
     let mut notes: Vec<_> = channel.notes.iter().collect();
     notes.sort_by_key(|n| n.y);
-    let mut restart = notes.first().map_or(0.0, |n| timeline.time(n.y.into()));
-    let mut index = 0;
-    while index < notes.len() {
-        let end = index + notes[index..].partition_point(|n| n.y == notes[index].y);
-        let time = timeline.time(notes[index].y.into());
-        if notes[index..end].iter().any(|n| !n.c) {
+    let mut groups = notes
+        .chunk_by(|a, b| a.y == b.y)
+        .map(|group| (group, timeline.time(group[0].y.into())))
+        .peekable();
+    let mut restart = groups.peek().map_or(0.0, |&(_, time)| time);
+    while let Some((group, time)) = groups.next() {
+        if group.iter().any(|n| !n.c) {
             restart = time;
         }
         let id = u32::try_from(chart.sample_slices.len()).context("Too many sound slices")?;
-        chart.wav_paths.insert(id, path.clone());
+        if let Some(path) = &path {
+            chart.wav_paths.insert(id, Arc::clone(path));
+            if !fallbacks.is_empty() {
+                chart.wav_fallbacks.insert(id, Arc::clone(&fallbacks));
+            }
+        }
         chart.sample_slices.insert(
             id,
             SampleSlice {
                 start_ms: time - restart,
-                duration_ms: notes.get(end).map(|n| timeline.time(n.y.into()) - time),
+                duration_ms: groups.peek().map(|&(_, next_time)| next_time - time),
             },
         );
-        for note in &notes[index..end] {
+        for note in group {
             if let Some(lane) = lane(note.x.unwrap_or(0), chart.lane_count, mode) {
-                chart.notes.push(Note {
-                    time_ms: time,
+                playable.push(layers::PlayableLayer {
+                    pulse: note.y,
+                    length: note.l,
                     lane,
-                    keysound: Some(id),
-                    end_ms: (note.l > 0)
-                        .then(|| timeline.time(u64::from(note.y) + u64::from(note.l))),
-                    ..Note::default()
+                    keysound: id,
                 });
             } else {
                 chart.bgm.push(BgmEvent {
@@ -146,7 +183,6 @@ fn add_channel(
                 });
             }
         }
-        index = end;
     }
     Ok(())
 }
@@ -162,21 +198,26 @@ fn lane(x: u32, count: usize, mode: &str) -> Option<usize> {
     }
 }
 
-fn asset_path(dir: &Path, assets: &AssetIndex, name: &str, extensions: &[&str]) -> Result<PathBuf> {
+fn audio_paths(assets: &AssetIndex, name: &str) -> (Option<Arc<Path>>, Arc<[PathBuf]>) {
     #[cfg(test)]
     tests::ASSET_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-    let normalized = name.replace('\\', "/");
-    let path = Path::new(&normalized);
-    ensure!(
-        !normalized.contains([':', '\0'])
-            && path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-        "Invalid asset path"
-    );
-    Ok(assets
-        .resolve_path(name, extensions)
-        .unwrap_or_else(|| dir.join(path)))
+    let mut candidates = assets.resolve_candidates(name, &["wav", "ogg", "mp3"]);
+    let primary = candidates.next();
+    let extension = primary.as_deref().and_then(Path::extension);
+    let fallbacks = candidates
+        .filter(|path| {
+            !extension
+                .zip(path.extension())
+                .is_some_and(|(primary, candidate)| primary.eq_ignore_ascii_case(candidate))
+        })
+        .collect();
+    (primary.map(Arc::from), fallbacks)
+}
+
+fn asset_path(assets: &AssetIndex, name: &str, extensions: &[&str]) -> Option<PathBuf> {
+    #[cfg(test)]
+    tests::ASSET_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+    assets.resolve_path(name, extensions)
 }
 
 #[cfg(test)]

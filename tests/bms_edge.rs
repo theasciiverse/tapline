@@ -56,6 +56,42 @@ fn header_only_file_still_reports_metadata() {
 }
 
 #[test]
+fn plain_wav_replaces_extended_sample_settings_but_keeps_wav_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.bms");
+    let replacement = dir.path().join("replacement.wav");
+    let original = dir.path().join("original.wav");
+    std::fs::write(&replacement, []).unwrap();
+    std::fs::write(&original, []).unwrap();
+    std::fs::write(
+        &path,
+        "\
+#EXWAV01 pvf 10000 -2000 22050 original.wav
+#WAVCMD 00 01 72
+#WAVCMD 01 01 50
+#WAVCMD 02 01 200
+#WAV01 replacement.wav
+#EXWAV01 p 10001 original.wav
+#00011:01
+",
+    )
+    .unwrap();
+
+    let chart = bms::load_with_seed(&path, 0.0, 1).unwrap();
+    assert_eq!(chart.notes[0].keysound, Some(1));
+    assert_eq!(chart.wav_paths[&1].as_ref(), replacement.as_path());
+    let settings = &chart.sample_settings[&1];
+    assert_eq!(
+        (settings.pan, settings.attenuation, settings.frequency),
+        (0, 0, None)
+    );
+    assert_eq!(
+        (settings.pitch, settings.volume, settings.length),
+        (Some(72), Some(50), Some(200))
+    );
+}
+
+#[test]
 fn utf8_bom_is_stripped_before_parsing() {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(b"#TITLE BOM Test\n#BPM 140\n#00111:0100\n");
@@ -212,6 +248,20 @@ fn invalid_unreferenced_extended_bpm_does_not_abort_an_otherwise_valid_chart() {
 }
 
 #[test]
+fn invalid_stop_definitions_do_not_change_note_timing() {
+    for stop in ["0", "-48", "NaN", "invalid"] {
+        let path = write_text(&format!(
+            "#BPM 120\n#STOP01 {stop}\n#STOP02 48\n#00109:0102\n#00111:01010101\n"
+        ));
+        let chart = bms::load(&path, 0.0).unwrap_or_else(|e| panic!("STOP01 {stop}: {e}"));
+        let note_times: Vec<_> = chart.notes.iter().map(|note| note.time_ms).collect();
+
+        assert_eq!(note_times, [2000.0, 2500.0, 3000.0, 4000.0], "{stop}");
+        assert!(bms::read_meta(&path).is_ok(), "STOP01 {stop}");
+    }
+}
+
+#[test]
 fn overflowing_timing_is_rejected_before_creating_notes() {
     for text in [
         "#BPM 1e-308\n#00111:0101\n",
@@ -251,20 +301,13 @@ fn bpm_changes_and_stops_keep_all_event_times_finite() {
     assert!(chart
         .notes
         .iter()
-        .chain(&chart.p2_notes)
         .all(|note| { note.time_ms.is_finite() && note.end_ms.is_none_or(f64::is_finite) }));
-    assert!(chart
-        .mines
-        .iter()
-        .chain(&chart.p2_mines)
-        .all(|mine| mine.time_ms.is_finite()));
+    assert!(chart.mines.iter().all(|mine| mine.time_ms.is_finite()));
     assert!(!chart.invisible_notes.is_empty());
     assert!(chart.invisible_notes.iter().any(|note| note.lane == 4));
-    assert!(chart.p2_invisible_notes.is_empty());
     assert!(chart
         .invisible_notes
         .iter()
-        .chain(&chart.p2_invisible_notes)
         .all(|note| note.time_ms.is_finite()));
     assert!(chart.bgm.iter().all(|event| event.time_ms.is_finite()));
     assert!(chart.bga.iter().all(|event| event.time_ms.is_finite()));
@@ -320,7 +363,7 @@ fn wav_references_that_do_not_exist_are_dropped_from_wav_paths() {
 fn lntype_two_merges_runs_and_preserves_the_first_keysound_on_both_sides() {
     let path = write_text("#BPM 60\n#LNTYPE 2\n#00151:0102030000040000\n#00161:0102030000040000\n");
     let chart = bms::load(&path, 0.0).unwrap();
-    assert!(chart.p2_notes.is_empty());
+    assert_eq!(chart.notes.len(), 4);
     for lane in [0, 4] {
         let notes = chart
             .notes
@@ -343,7 +386,7 @@ fn lntype_two_preserves_base62_keysounds_on_both_sides() {
         "#BASE 62\n#BPM 60\n#LNTYPE 2\n#00151:0A000a00\n#00161:0A000a00\n#00197:0a\n#00198:FF\n",
     );
     let chart = bms::load(&path, 0.0).unwrap();
-    assert!(chart.p2_notes.is_empty());
+    assert_eq!(chart.notes.len(), 4);
     for lane in [0, 4] {
         let notes = chart
             .notes
@@ -406,6 +449,39 @@ fn lntype_two_endpoints_follow_measure_scales_bpm_changes_and_stops() {
 }
 
 #[test]
+fn lntype_two_start_at_fractional_stop_uses_arrival_time() {
+    let path = write_text("#BPM 120\n#LNTYPE 2\n#STOP01 48\n#00209:000100\n#00251:000100\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    assert_eq!(chart.notes.len(), 1);
+    let note = &chart.notes[0];
+    assert!((note.time_ms - (4000.0 + 2000.0 / 3.0)).abs() < 1e-6);
+    assert!((note.end_ms.unwrap() - (4500.0 + 4000.0 / 3.0)).abs() < 1e-6);
+}
+
+#[test]
+fn lntype_two_end_at_fractional_stop_uses_arrival_time() {
+    let path = write_text("#BPM 120\n#LNTYPE 2\n#STOP01 48\n#00209:000100\n#00251:010000\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    assert_eq!(chart.notes.len(), 1);
+    let note = &chart.notes[0];
+    assert_eq!(note.time_ms, 4000.0);
+    assert!((note.end_ms.unwrap() - (4000.0 + 2000.0 / 3.0)).abs() < 1e-6);
+}
+
+#[test]
+fn lntype_two_merges_across_fractional_stop_and_measure_boundary() {
+    let path = write_text(
+        "#BPM 120\n#LNTYPE 2\n#STOP01 48\n#00209:000100\n#00251:010000\n#00251:000002020202\n#00351:0300\n",
+    );
+    let chart = bms::load(&path, 0.0).unwrap();
+    assert_eq!(chart.notes.len(), 1);
+    let note = &chart.notes[0];
+    assert_eq!(note.keysound, Some(1));
+    assert_eq!(note.time_ms, 4000.0);
+    assert!((note.end_ms.unwrap() - 7500.0).abs() < 1e-6);
+}
+
+#[test]
 fn default_and_explicit_lntype_one_keep_pairing_slots_and_ignore_unmatched_starts() {
     for header in ["", "#LNTYPE 1\n"] {
         let path = write_text(&format!("#BPM 60\n{header}#00151:010203040500\n"));
@@ -423,7 +499,6 @@ fn duplicate_normal_notes_use_the_last_keysound_on_both_sides() {
     for channel in ["11", "21"] {
         let path = write_text(&format!("#BPM 60\n#001{channel}:01\n#001{channel}:02\n"));
         let chart = bms::load(&path, 0.0).unwrap();
-        assert!(chart.p2_notes.is_empty());
         let notes = &chart.notes;
         assert_eq!(notes[0].lane, if channel == "11" { 0 } else { 5 });
         assert_eq!(notes.len(), 1);
@@ -434,14 +509,16 @@ fn duplicate_normal_notes_use_the_last_keysound_on_both_sides() {
 
 #[test]
 fn duplicate_positions_merge_across_different_slot_counts() {
-    let path = write_text("#BPM 60\n#00111:010203\n#00111:000004000500\n#00112:06\n#00211:07\n");
+    let path =
+        write_text("#BPM 60\n#BASE 62\n#00111:0A0203\n#00111:00000a000500\n#00112:06\n#00211:07\n");
     let chart = bms::load(&path, 0.0).unwrap();
     let keysounds: Vec<_> = chart
         .notes
         .iter()
         .map(|note| note.keysound.unwrap())
         .collect();
-    assert_eq!(keysounds, vec![1, 6, 4, 5, 7]);
+    assert_eq!(keysounds, vec![10, 6, 36, 5, 7]);
+    assert!((chart.notes[2].time_ms - (4000.0 + 4000.0 / 3.0)).abs() < 1e-6);
 }
 
 #[test]
@@ -451,7 +528,6 @@ fn duplicate_long_note_endpoints_merge_before_pairing_on_both_sides() {
             "#BPM 60\n#001{channel}:0101\n#001{channel}:02000200\n"
         ));
         let chart = bms::load(&path, 0.0).unwrap();
-        assert!(chart.p2_notes.is_empty());
         let notes = &chart.notes;
         assert_eq!(notes[0].lane, if channel == "51" { 0 } else { 5 });
         assert_eq!(notes.len(), 1);
@@ -464,9 +540,10 @@ fn duplicate_long_note_endpoints_merge_before_pairing_on_both_sides() {
 #[test]
 fn duplicate_landmines_use_the_last_base36_damage_on_both_sides() {
     for channel in ["D1", "E1"] {
-        let path = write_text(&format!("#BPM 60\n#001{channel}:0A\n#001{channel}:ZZ00\n"));
+        let path = write_text(&format!(
+            "#BPM 60\n#BASE 62\n#001{channel}:0A\n#001{channel}:zz00\n"
+        ));
         let chart = bms::load(&path, 0.0).unwrap();
-        assert!(chart.p2_mines.is_empty());
         let mines = &chart.mines;
         assert_eq!(mines[0].lane, if channel == "D1" { 0 } else { 5 });
         assert_eq!(mines.len(), 1);
@@ -482,6 +559,43 @@ fn duplicate_lnobj_objects_merge_before_promotion() {
     assert_eq!(chart.notes.len(), 1);
     assert_eq!(chart.notes[0].keysound, Some(2));
     assert_eq!(chart.notes[0].end_ms, Some(6000.0));
+}
+
+#[test]
+fn lnobj_preserves_dedicated_hold_with_matching_keysound() {
+    let path = write_text("#BPM 120\n#LNOBJ ZZ\n#00011:02\n#00151:ZZ01\n#00211:03ZZ\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    let notes: Vec<_> = chart
+        .notes
+        .iter()
+        .map(|note| (note.lane, note.time_ms, note.end_ms, note.keysound))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            (0, 0.0, None, Some(2)),
+            (0, 2000.0, Some(3000.0), Some(1295)),
+            (0, 4000.0, Some(5000.0), Some(3)),
+        ]
+    );
+}
+
+#[test]
+fn lnobj_pairs_visible_objects_across_a_dedicated_hold() {
+    let path = write_text("#BPM 120\n#LNOBJ ZZ\n#00021:02\n#00161:0301\n#00221:ZZ\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    let notes: Vec<_> = chart
+        .notes
+        .iter()
+        .map(|note| (note.time_ms, note.end_ms, note.keysound))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            (0.0, Some(4000.0), Some(2)),
+            (2000.0, Some(3000.0), Some(3))
+        ]
+    );
 }
 
 #[test]
@@ -504,7 +618,6 @@ fn lntype_two_uses_pms_lanes_without_duplicate_p2_notes() {
     assert_eq!(chart.notes[0].lane, 5);
     assert_eq!(chart.notes[0].time_ms, 4000.0);
     assert_eq!(chart.notes[0].end_ms, Some(7000.0));
-    assert!(chart.p2_notes.is_empty());
 }
 
 #[test]
@@ -515,6 +628,38 @@ fn lntype_two_duplicate_slots_preserve_the_last_keysound() {
     assert_eq!(chart.notes[0].keysound, Some(2));
     assert_eq!(chart.notes[0].time_ms, 4000.0);
     assert_eq!(chart.notes[0].end_ms, Some(6000.0));
+}
+
+#[test]
+fn lntype_two_shared_start_preserves_wider_slot_and_uses_last_keysound() {
+    for lines in ["#00151:01\n#00151:0200", "#00151:0100\n#00151:02"] {
+        let path = write_text(&format!("#BPM 60\n#LNTYPE 2\n{lines}\n"));
+        let chart = bms::load(&path, 0.0).unwrap();
+        assert_eq!(chart.notes.len(), 1);
+        assert_eq!(chart.notes[0].time_ms, 4000.0);
+        assert_eq!(chart.notes[0].end_ms, Some(8000.0));
+        assert_eq!(chart.notes[0].keysound, Some(2));
+    }
+}
+
+#[test]
+fn lntype_two_shared_interior_slot_extends_hold_without_changing_its_keysound() {
+    let path = write_text("#BPM 60\n#LNTYPE 2\n#00151:0102\n#00151:00000300\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    assert_eq!(chart.notes.len(), 1);
+    assert_eq!(chart.notes[0].time_ms, 4000.0);
+    assert_eq!(chart.notes[0].end_ms, Some(8000.0));
+    assert_eq!(chart.notes[0].keysound, Some(1));
+}
+
+#[test]
+fn lntype_one_shared_start_uses_last_keysound_and_pairs_distinct_endpoints() {
+    let path = write_text("#BPM 60\n#LNTYPE 1\n#00151:0103\n#00151:02000000\n");
+    let chart = bms::load(&path, 0.0).unwrap();
+    assert_eq!(chart.notes.len(), 1);
+    assert_eq!(chart.notes[0].time_ms, 4000.0);
+    assert_eq!(chart.notes[0].end_ms, Some(6000.0));
+    assert_eq!(chart.notes[0].keysound, Some(2));
 }
 
 #[test]
@@ -586,14 +731,15 @@ fn loaded_mines_scale_damage_break_combo_and_allow_recovery_after_zz() {
 #[test]
 fn simultaneous_mines_each_apply_damage_while_a_normal_note_still_scores() {
     let path = write_text("#BPM 60\n#TOTAL 10\n#00011:01\n#00111:01\n#001D1:0A\n#001D1:0001\n");
-    let mut game = tapline::game::Game::new(bms::load(&path, 0.0).unwrap());
-    game.hit(0, 0.0);
+    let mut chart = bms::load(&path, 0.0).unwrap();
     // Two distinct timestamps within the same press window both detonate.
-    game.chart.mines[1].time_ms = 4040.0;
+    chart.mines[1].time_ms = 4040.0;
+    let mut game = tapline::game::Game::new(chart);
+    game.hit(0, 0.0);
     game.hit(0, 4000.0);
     assert_eq!(game.gauge.value(), 24.5);
     assert_eq!(game.perfect, 2);
     assert_eq!(game.miss, 0);
     assert_eq!(game.combo, 1);
-    assert!(game.chart.mines.iter().all(|mine| mine.exploded));
+    assert!((0..game.chart().mines.len()).all(|i| game.mine_exploded(i)));
 }

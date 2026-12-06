@@ -4,6 +4,23 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::Command;
 
 #[test]
+fn alternate_screen_requests_printable_key_events() {
+    if std::env::var_os("TAPLINE_RAW_MODE_TEST_CHILD").is_none() {
+        check_in_child();
+        return;
+    }
+
+    let mut output = Vec::new();
+    // Kitty flags 2 (event types) and 8 (all keys as escape codes).
+    with_alt_screen(&mut output, |output| {
+        assert!(output.ends_with(b"\x1b[>10u"));
+        Ok(())
+    })
+    .unwrap();
+    assert!(output.windows(5).any(|bytes| bytes == b"\x1b[<1u"));
+}
+
+#[test]
 fn initialization_output_failure_restores_terminal() {
     check_output_failure(1);
 }
@@ -15,7 +32,11 @@ fn restoration_output_failure_restores_terminal() {
 
 fn check_output_failure(fail_on_flush: usize) {
     if std::env::var_os("TAPLINE_RAW_MODE_TEST_CHILD").is_some() {
-        let mut output = FailingOutput { fail_on_flush };
+        let mut output = FailingOutput {
+            bytes: Vec::new(),
+            flushes: 0,
+            fail_on_flush,
+        };
         let mut ran = false;
         let result = with_alt_screen(&mut output, |_| {
             ran = true;
@@ -24,6 +45,8 @@ fn check_output_failure(fail_on_flush: usize) {
         });
         assert_eq!(ran, fail_on_flush != 1);
         if fail_on_flush == 1 {
+            assert_eq!(output.bytes, b"\x1b[?1049h\x1b[?25l\x1b[?25h\x1b[?1049l");
+            assert_eq!(output.flushes, 2);
             // Initialization failed before `f` ran: there is no inner
             // result to preserve, so the write error must propagate.
             assert_eq!(
@@ -103,17 +126,19 @@ fn settings(file: &File) -> libc::termios {
 }
 
 struct FailingOutput {
+    bytes: Vec<u8>,
+    flushes: usize,
     fail_on_flush: usize,
 }
 
 impl Write for FailingOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
+        self.bytes.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.fail_on_flush -= 1;
-        if self.fail_on_flush == 0 {
+        self.flushes += 1;
+        if self.flushes == self.fail_on_flush {
             assert!(terminal::is_raw_mode_enabled()?);
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output failed"));
         }

@@ -1,16 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod layout;
+pub use layout::{Lane, LaneRole, Modifier, Player};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Note {
     pub time_ms: f64,
     pub lane: usize,
-    pub hit: bool,
     pub keysound: Option<u32>,
     /// For long notes, the end time of the hold in ms. `None` for taps.
     pub end_ms: Option<f64>,
-    /// Timestamp of the frame that started holding this long note. `None` for
-    /// taps and for LNs that haven't been pressed yet.
-    pub held_since: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,8 +32,6 @@ pub struct Mine {
     pub lane: usize,
     /// Base-36 damage value from the BMS chart (1–1295), in half percentage points.
     pub damage: u32,
-    /// Set once the player triggers the mine so it isn't punished twice.
-    pub exploded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +56,7 @@ pub struct BgaEvent {
 #[derive(Debug, Clone)]
 pub struct TextEvent {
     pub time_ms: f64,
-    pub text: String,
+    pub text: Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -101,6 +99,7 @@ pub struct SampleSlice {
     pub duration_ms: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct Chart {
     pub title: String,
     pub subtitle: String,
@@ -114,39 +113,71 @@ pub struct Chart {
     pub asset_dir: PathBuf,
     pub maker: String,
     pub bpm: f64,
-    pub playlevel: Option<u8>,
+    pub playlevel: Option<u32>,
     pub difficulty: Option<u8>,
     pub rank: Option<u8>,
     pub def_exrank: Option<f64>,
     pub exrank_defs: std::collections::HashMap<u32, f64>,
     pub exrank_events: Vec<ExRankEvent>,
     pub total: Option<f64>,
+    pub gauge_recovery_multiplier: f64,
     pub vol_wav: Option<u8>,
     pub ln_mode: LnMode,
     pub volume_events: Vec<VolumeEvent>,
     pub notes: Vec<Note>,
     pub invisible_notes: Vec<InvisibleNote>,
     pub mines: Vec<Mine>,
-    pub p2_notes: Vec<Note>,
-    pub p2_invisible_notes: Vec<InvisibleNote>,
-    pub p2_mines: Vec<Mine>,
     pub bgm: Vec<BgmEvent>,
+    /// Scroll rate changes in ascending time order.
     pub scroll: Vec<ScrollEvent>,
+    /// Display speed changes in ascending time order.
     pub speed: Vec<ScrollEvent>,
+    pub object_id_base: u32,
     pub bga: Vec<BgaEvent>,
     pub bga_extensions: crate::bga::Extensions,
     pub text_events: Vec<TextEvent>,
     pub bmp_paths: std::collections::HashMap<u32, PathBuf>,
+    /// Lead-in already included in the chart's timestamps, in milliseconds.
+    pub lead_in_ms: f64,
     pub duration_ms: f64,
+    pub trailing_stop_completion_ms: Option<f64>,
     pub lane_count: usize,
     pub keys: Vec<Vec<char>>,
+    pub lanes: Vec<Lane>,
+    /// The play modifier applied to this chart's key-lane layout, if any.
+    pub modifier: Modifier,
     pub sample_settings: std::collections::HashMap<u32, crate::sample_settings::SampleSettings>,
     pub sound_layers: std::collections::HashMap<u32, Vec<u32>>,
     pub sample_slices: std::collections::HashMap<u32, SampleSlice>,
-    pub wav_paths: std::collections::HashMap<u32, PathBuf>,
+    /// Ordered fallback paths for bmson sound slices.
+    pub wav_fallbacks: std::collections::HashMap<u32, Arc<[PathBuf]>>,
+    pub wav_paths: std::collections::HashMap<u32, Arc<Path>>,
 }
 
 impl Chart {
+    pub fn visual_deadline_ms(&self) -> f64 {
+        self.last_visual_event_ms()
+            .map_or(0.0, |time_ms| (time_ms + 2500.0).max(0.0))
+    }
+
+    pub(crate) fn last_visual_event_ms(&self) -> Option<f64> {
+        let visual_effects = self
+            .bga_extensions
+            .events
+            .iter()
+            .filter(|event| match event.effect {
+                crate::bga::Effect::Opacity(..) => true,
+                crate::bga::Effect::Color(_, id) => self.bga_extensions.argb.contains_key(&id),
+                crate::bga::Effect::Switch(id) => self.bga_extensions.has_playable_switch(id),
+            });
+        self.bga
+            .iter()
+            .map(|event| event.time_ms)
+            .chain(self.text_events.iter().map(|event| event.time_ms))
+            .chain(visual_effects.map(|event| event.time_ms))
+            .reduce(f64::max)
+    }
+
     pub fn judgment_scale(&self, time_ms: f64) -> f64 {
         let index = self.exrank_events.partition_point(|e| e.time_ms <= time_ms);
         if index > 0 {
@@ -183,28 +214,32 @@ impl Default for Chart {
             exrank_defs: std::collections::HashMap::new(),
             exrank_events: Vec::new(),
             total: None,
+            gauge_recovery_multiplier: 1.0,
             vol_wav: None,
             ln_mode: LnMode::default(),
             volume_events: Vec::new(),
             notes: Vec::new(),
             invisible_notes: Vec::new(),
             mines: Vec::new(),
-            p2_notes: Vec::new(),
-            p2_invisible_notes: Vec::new(),
-            p2_mines: Vec::new(),
             bgm: Vec::new(),
             scroll: Vec::new(),
             speed: Vec::new(),
+            object_id_base: 36,
             bga: Vec::new(),
             bga_extensions: Default::default(),
             text_events: Vec::new(),
             bmp_paths: std::collections::HashMap::new(),
+            lead_in_ms: 0.0,
             duration_ms: 0.0,
+            trailing_stop_completion_ms: None,
             lane_count: 4,
             keys: keys_for(4),
+            lanes: Lane::ordinary(4),
+            modifier: Modifier::Off,
             sample_settings: Default::default(),
             sound_layers: std::collections::HashMap::new(),
             sample_slices: std::collections::HashMap::new(),
+            wav_fallbacks: std::collections::HashMap::new(),
             wav_paths: std::collections::HashMap::new(),
         }
     }
@@ -213,22 +248,31 @@ impl Default for Chart {
 impl Chart {
     /// Display distance in normal-speed milliseconds; judgment stays time-based.
     pub fn scroll_distance(&self, time_ms: f64, now_ms: f64) -> f64 {
-        let coordinate = |time: f64| {
-            let mut rate = 1.0;
-            let mut distance = time;
-            for event in self.scroll.iter().take_while(|e| e.time_ms <= time) {
-                distance += (time - event.time_ms) * (event.multiplier - rate);
-                rate = event.multiplier;
-            }
-            distance
-        };
-        let speed = self
-            .speed
-            .iter()
-            .rev()
-            .find(|e| e.time_ms <= now_ms)
-            .map_or(1.0, |e| e.multiplier);
-        (coordinate(time_ms) - coordinate(now_ms)) * speed
+        crate::scroll::distance(self, time_ms, now_ms)
+    }
+
+    /// Applies a RANDOM/MIRROR key-lane permutation to notes, invisible notes,
+    /// mines, and resolved BGA switch triggers while keeping lane roles and
+    /// physical key bindings fixed. Note events carry their sample IDs with
+    /// them, so manual judged hits use the remapped visible note's sound and
+    /// empty presses use assignments from remapped visible and invisible events.
+    pub fn apply_modifier(&mut self, modifier: Modifier, seed: u64) {
+        self.modifier = modifier;
+        if modifier == Modifier::Off {
+            return;
+        }
+        let perm = Lane::permutation(&self.lanes, modifier, seed);
+        let remap = |lane: &mut usize| *lane = perm.get(*lane).copied().unwrap_or(*lane);
+        self.notes.iter_mut().for_each(|note| remap(&mut note.lane));
+        self.invisible_notes
+            .iter_mut()
+            .for_each(|note| remap(&mut note.lane));
+        self.mines.iter_mut().for_each(|mine| remap(&mut mine.lane));
+        self.bga_extensions
+            .switches
+            .values_mut()
+            .filter_map(|switch| switch.lane.as_mut())
+            .for_each(remap);
     }
 }
 
@@ -293,6 +337,24 @@ pub fn keys_for(lane_count: usize) -> Vec<Vec<char>> {
     raw.iter().map(|ks| ks.to_vec()).collect()
 }
 
+/// Beat length of each section in the built-in practice chart, in order.
+/// Chart generation and CLI startup validation both derive their section
+/// timing from this definition, so adding or resizing a section updates the
+/// validated duration along with the notes it places.
+pub const PRACTICE_SECTION_BEATS: &[f64] = &[16.0, 16.0, 16.0, 16.0];
+
+/// Silence appended after the final chord, in milliseconds.
+pub const PRACTICE_ENDING_MS: f64 = 2000.0;
+
+/// Total built-in chart duration, including the ending silence.
+pub fn built_in_duration(bpm: f64, lead_in_ms: f64) -> f64 {
+    let beat = 60_000.0 / bpm;
+    PRACTICE_SECTION_BEATS
+        .iter()
+        .fold(lead_in_ms, |time, beats| time + beats * beat)
+        + PRACTICE_ENDING_MS
+}
+
 pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
     let beat = 60_000.0 / bpm;
     let mut notes: Vec<Note> = Vec::new();
@@ -302,16 +364,20 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
             notes.push(Note {
                 time_ms: offset + frac * beat,
                 lane: *lane,
-                hit: false,
                 keysound: None,
                 end_ms: None,
-                held_since: None,
             });
         }
     };
 
     let mut t = lead_in_ms;
-    let sec = 16.0 * beat;
+    let mut section_beats = PRACTICE_SECTION_BEATS.iter();
+    let mut advance = |t: &mut f64| {
+        let beats = section_beats
+            .next()
+            .expect("built-in chart needs a section length per section");
+        *t += beats * beat;
+    };
 
     let easy: Vec<(f64, usize)> = (0..16)
         .map(|i| {
@@ -327,7 +393,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         })
         .collect();
     section(t, &easy, &mut notes);
-    t += sec;
+    advance(&mut t);
 
     let mid: Vec<(f64, usize)> = (0..32)
         .map(|i| {
@@ -343,7 +409,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         })
         .collect();
     section(t, &mid, &mut notes);
-    t += sec;
+    advance(&mut t);
 
     let syncopated: Vec<(f64, usize)> = (0..16)
         .flat_map(|i| {
@@ -362,7 +428,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         })
         .collect();
     section(t, &syncopated, &mut notes);
-    t += sec;
+    advance(&mut t);
 
     let finale: Vec<(f64, usize)> = (0..32)
         .flat_map(|i| {
@@ -371,21 +437,19 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         })
         .collect();
     section(t, &finale, &mut notes);
-    t += sec;
+    advance(&mut t);
 
     for lane in 0..4 {
         notes.push(Note {
             time_ms: t,
             lane,
-            hit: false,
             keysound: None,
             end_ms: None,
-            held_since: None,
         });
     }
 
     notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
-    let duration_ms = t + 2000.0;
+    let duration_ms = t + PRACTICE_ENDING_MS;
     Chart {
         title: "Built-in Practice".into(),
         artist: "tapline".into(),
@@ -393,6 +457,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         playlevel: Some(3),
         difficulty: Some(2),
         notes,
+        lead_in_ms,
         duration_ms,
         ..Chart::default()
     }
@@ -401,6 +466,16 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_duration_matches_the_generated_chart_duration() {
+        for bpm in [60.0, 120.0, 180.0, 333.0] {
+            for lead_in_ms in [0.0, 500.0, 2000.0] {
+                let chart = built_in(bpm, lead_in_ms);
+                assert_eq!(built_in_duration(bpm, lead_in_ms), chart.duration_ms);
+            }
+        }
+    }
 
     #[test]
     fn scroll_integrates_changes_and_speed_scales_current_spacing() {
@@ -542,6 +617,38 @@ mod tests {
             slow_last,
             fast_last
         );
+    }
+
+    #[test]
+    fn apply_modifier_off_leaves_notes_lanes_and_tag_unchanged() {
+        let mut chart = built_in(120.0, 0.0);
+        let original: Vec<usize> = chart.notes.iter().map(|n| n.lane).collect();
+        chart.apply_modifier(Modifier::Off, 1);
+        assert_eq!(chart.modifier, Modifier::Off);
+        assert_eq!(
+            chart.notes.iter().map(|n| n.lane).collect::<Vec<_>>(),
+            original
+        );
+    }
+
+    #[test]
+    fn apply_modifier_mirror_remaps_notes_invisible_notes_and_mines() {
+        let mut chart = built_in(120.0, 0.0);
+        chart.mines.push(Mine {
+            time_ms: 0.0,
+            lane: 0,
+            damage: 1,
+        });
+        chart.invisible_notes.push(InvisibleNote {
+            time_ms: 0.0,
+            lane: 1,
+            keysound: 1,
+        });
+        chart.apply_modifier(Modifier::Mirror, 0);
+        assert_eq!(chart.modifier, Modifier::Mirror);
+        assert!(chart.notes.iter().all(|n| n.lane < 4));
+        assert_eq!(chart.mines[0].lane, 3);
+        assert_eq!(chart.invisible_notes[0].lane, 2);
     }
 
     #[test]

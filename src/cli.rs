@@ -1,3 +1,4 @@
+pub use crate::keymap::Keymap;
 use crate::{bms, bmson, select};
 use anyhow::Result;
 use clap::Parser;
@@ -15,6 +16,10 @@ pub struct Args {
     #[arg(short, long)]
     pub dir: Option<PathBuf>,
 
+    /// Load gameplay key overrides from a JSON file.
+    #[arg(long, value_name = "FILE")]
+    pub keymap: Option<PathBuf>,
+
     /// Finite, positive BPM for the built-in chart (ignored when a BMS chart is loaded).
     #[arg(short, long, default_value_t = 120.0, value_parser = parse_bpm)]
     pub bpm: f64,
@@ -23,20 +28,25 @@ pub struct Args {
     #[arg(long, default_value_t = 2000.0, value_parser = parse_countdown)]
     pub countdown_ms: f64,
 
+    /// Note scroll speed multiplier (0.25 to 4.0).
+    #[arg(long, default_value_t = 1.0, value_parser = parse_scroll_speed)]
+    pub scroll_speed: f64,
+
     /// Play the built-in chart, skipping the selector.
     #[arg(long)]
     pub built_in: bool,
 
-    /// Disable audio even if a device is available.
+    /// Disable gameplay audio and selector previews.
     #[arg(long)]
     pub no_audio: bool,
 
-    /// Play a short beep at startup to verify audio, then exit.
+    /// Verify audio with a short sequence of beeps, then exit.
+    /// Uses its own audio path even with --no-audio.
     #[arg(long)]
     pub test_tone: bool,
 
     /// Play a synthesized beep on every note hit (per-lane pitch).
-    /// Used automatically if no BMS keysound is loaded.
+    /// Used automatically only when no chart samples decode, including BGM.
     #[arg(long)]
     pub synth: bool,
 
@@ -54,12 +64,16 @@ pub struct Args {
     /// Watch the chart play itself: every note hit on time (nothing is saved).
     #[arg(long)]
     pub autoplay: bool,
+    /// Key-lane play modifier: shuffle (`random`) or reverse (`mirror`) each
+    /// player's key lanes, or leave the chart's original layout (`off`).
+    #[arg(long, default_value_t = crate::chart::Modifier::Off, value_parser = parse_modifier)]
+    pub modifier: crate::chart::Modifier,
 }
 
 impl Args {
     /// Reject combined timing values that would overflow the built-in chart duration.
     pub fn validate(&self) -> Result<(), clap::Error> {
-        if built_in_duration(self.bpm, self.countdown_ms).is_finite() {
+        if crate::chart::built_in_duration(self.bpm, self.countdown_ms).is_finite() {
             Ok(())
         } else {
             Err(clap::Error::raw(
@@ -72,7 +86,7 @@ impl Args {
 
 pub enum ChartChoice {
     File(PathBuf),
-    Selected(Box<bms::ChartMeta>),
+    Selected(Box<select::ChartEntry>),
     Cancelled,
     BuiltIn,
 }
@@ -100,7 +114,7 @@ pub fn choose_chart_with_selector(
         return Ok(ChartChoice::BuiltIn);
     }
     let charts = state.scan_all(&dirs);
-    if charts.is_empty() {
+    if charts.is_empty() && !state.reopening_selector {
         return Ok(ChartChoice::BuiltIn);
     }
     Ok(
@@ -113,29 +127,38 @@ pub fn choose_chart_with_selector(
 
 pub type LoadedSession = (crate::chart::Chart, Option<crate::results::Identity>);
 
+#[derive(Debug)]
+pub struct ChartRevisionChanged;
+
+impl std::fmt::Display for ChartRevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The selected chart changed on disk")
+    }
+}
+
+impl std::error::Error for ChartRevisionChanged {}
+
 pub fn load_session(choice: &ChartChoice, args: &Args) -> Result<Option<LoadedSession>> {
     use crate::results::Identity;
-    let (path, seed) = match choice {
-        ChartChoice::File(path) => (path, (!bmson::is_bmson(path)).then(bms::random_seed)),
-        ChartChoice::Selected(meta) => (
-            &meta.path,
-            (!bmson::is_bmson(&meta.path)).then_some(meta.random_seed),
+    let (path, seed, expected) = match choice {
+        ChartChoice::File(path) => (path, (!bmson::is_bmson(path)).then(bms::random_seed), None),
+        ChartChoice::Selected(entry) => (
+            &entry.path,
+            entry.identity.random_seed,
+            Some(&entry.identity),
         ),
         ChartChoice::BuiltIn => {
-            return Ok(Some((
-                crate::chart::built_in(args.bpm, args.countdown_ms),
-                Some(Identity::built_in(args.bpm)),
-            )))
+            let mut chart = crate::chart::built_in(args.bpm, args.countdown_ms);
+            chart.apply_modifier(args.modifier, modifier_seed());
+            return Ok(Some((chart, Some(Identity::built_in(args.bpm)))));
         }
         ChartChoice::Cancelled => return Ok(None),
     };
     let bytes = crate::chart_file::read(path)?;
-    Ok(Some(session_from_bytes(
-        path,
-        &bytes,
-        seed,
-        args.countdown_ms,
-    )?))
+    let (mut chart, identity) =
+        session_from_bytes(path, &bytes, seed, args.countdown_ms, expected)?;
+    chart.apply_modifier(args.modifier, modifier_seed());
+    Ok(Some((chart, identity)))
 }
 
 fn session_from_bytes(
@@ -143,8 +166,12 @@ fn session_from_bytes(
     bytes: &[u8],
     seed: Option<u64>,
     lead_in_ms: f64,
+    expected: Option<&crate::results::Identity>,
 ) -> Result<LoadedSession> {
     let identity = crate::results::Identity::from_bytes(path, bytes, seed);
+    if expected.is_some_and(|entry| entry.key != identity.key) {
+        return Err(ChartRevisionChanged.into());
+    }
     let chart = match seed {
         Some(seed) => bms::load_bytes(path, bytes, lead_in_ms, seed)?,
         None => bmson::load_bytes(path, bytes, lead_in_ms)?,
@@ -159,7 +186,7 @@ pub fn load_chart(choice: &ChartChoice, args: &Args) -> Result<Option<crate::cha
 /// Parse a positive, finite BPM that keeps the built-in chart duration finite.
 fn parse_bpm(value: &str) -> Result<f64, String> {
     let bpm = value.parse::<f64>().map_err(|err| err.to_string())?;
-    if bpm.is_finite() && bpm > 0.0 && built_in_duration(bpm, 0.0).is_finite() {
+    if bpm.is_finite() && bpm > 0.0 && crate::chart::built_in_duration(bpm, 0.0).is_finite() {
         Ok(bpm)
     } else {
         Err(
@@ -169,11 +196,6 @@ fn parse_bpm(value: &str) -> Result<f64, String> {
     }
 }
 
-fn built_in_duration(bpm: f64, countdown_ms: f64) -> f64 {
-    let section = 16.0 * (60_000.0 / bpm);
-    (0..4).fold(countdown_ms, |time, _| time + section) + 2000.0
-}
-
 /// Parse a finite countdown, allowing zero to start without a delay.
 fn parse_countdown(value: &str) -> Result<f64, String> {
     let countdown = value.parse::<f64>().map_err(|err| err.to_string())?;
@@ -181,6 +203,15 @@ fn parse_countdown(value: &str) -> Result<f64, String> {
         Ok(countdown)
     } else {
         Err("countdown must be finite and non-negative".into())
+    }
+}
+
+fn parse_scroll_speed(value: &str) -> Result<f64, String> {
+    let speed = value.parse::<f64>().map_err(|err| err.to_string())?;
+    if (0.25..=4.0).contains(&speed) {
+        Ok(speed)
+    } else {
+        Err("scroll speed must be between 0.25 and 4.0 inclusive".into())
     }
 }
 
@@ -227,8 +258,22 @@ pub fn songs_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn parse_modifier(value: &str) -> Result<crate::chart::Modifier, String> {
+    use crate::chart::Modifier;
+    match value.to_ascii_lowercase().as_str() {
+        "off" => Ok(Modifier::Off),
+        "random" => Ok(Modifier::Random),
+        "mirror" => Ok(Modifier::Mirror),
+        _ => Err("modifier must be one of: off, random, mirror".into()),
+    }
+}
+
+fn modifier_seed() -> u64 {
+    crate::random_seed::from_env_or_random("TAPLINE_MODIFIER_SEED")
+}
+
 fn default_songs_dir() -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("TAPLINE_SONGS_DIR") {
+    if let Some(v) = std::env::var_os("TAPLINE_SONGS_DIR") {
         let p = PathBuf::from(v);
         if p.is_dir() {
             return Some(p);
@@ -240,13 +285,15 @@ fn default_songs_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = Path::new(&home).join(".tapline").join("songs");
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    None
+    [
+        "HOME",
+        #[cfg(windows)]
+        "USERPROFILE",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(|home| Path::new(&home).join(".tapline").join("songs"))
+    .find(|path| path.is_dir())
 }
 
 #[cfg(test)]
@@ -261,12 +308,26 @@ mod tests {
         assert!(a.dir.is_none());
         assert_eq!(a.bpm, 120.0);
         assert_eq!(a.countdown_ms, 2000.0);
+        assert_eq!(a.scroll_speed, 1.0);
         assert!(!a.built_in);
         assert!(!a.no_audio);
         assert!(!a.test_tone);
         assert!(!a.synth);
         assert!(!a.auto_ks);
         assert_eq!(a.audio_lead_ms, 0.0);
+        assert_eq!(a.modifier, crate::chart::Modifier::Off);
+    }
+
+    #[test]
+    fn args_validate_scroll_speed() {
+        for (value, expected) in [("0.25", 0.25), ("0.5", 0.5), ("2", 2.0), ("4", 4.0)] {
+            let args =
+                Args::try_parse_from(["tapline", &format!("--scroll-speed={value}")]).unwrap();
+            assert_eq!(args.scroll_speed, expected);
+        }
+        for value in ["0", "-1", "0.249", "4.001", "NaN", "inf", "-inf", "fast"] {
+            assert!(Args::try_parse_from(["tapline", &format!("--scroll-speed={value}")]).is_err());
+        }
     }
 
     #[test]
@@ -288,6 +349,8 @@ mod tests {
             "--auto-ks",
             "--audio-lead-ms",
             "80",
+            "--modifier",
+            "random",
         ]);
         assert_eq!(a.file.as_deref(), Some(Path::new("song.bms")));
         assert_eq!(a.dir.as_deref(), Some(Path::new("/tmp/songs")));
@@ -299,6 +362,30 @@ mod tests {
         assert!(a.synth);
         assert!(a.auto_ks);
         assert_eq!(a.audio_lead_ms, 80.0);
+        assert_eq!(a.modifier, crate::chart::Modifier::Random);
+    }
+
+    #[test]
+    fn args_parse_modifier_variants_case_insensitively() {
+        for (value, expected) in [
+            ("off", crate::chart::Modifier::Off),
+            ("RANDOM", crate::chart::Modifier::Random),
+            ("Mirror", crate::chart::Modifier::Mirror),
+        ] {
+            let a = Args::try_parse_from(["tapline", "--modifier", value]).unwrap();
+            assert_eq!(a.modifier, expected);
+        }
+        assert!(Args::try_parse_from(["tapline", "--modifier", "reverse"]).is_err());
+    }
+
+    #[test]
+    fn load_chart_applies_the_requested_modifier() {
+        let unmodified = crate::chart::built_in(120.0, 2000.0);
+        let mut args = base_args();
+        args.modifier = crate::chart::Modifier::Mirror;
+        let chart = load_chart(&ChartChoice::BuiltIn, &args).unwrap().unwrap();
+        assert_eq!(chart.modifier, crate::chart::Modifier::Mirror);
+        assert_eq!(chart.notes[0].lane, 3 - unmodified.notes[0].lane);
     }
 
     #[test]
@@ -307,6 +394,33 @@ mod tests {
         assert_eq!(a.bpm, 180.0);
         assert_eq!(a.file.as_deref(), Some(Path::new("song.bms")));
         assert_eq!(a.dir.as_deref(), Some(Path::new("/x")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    // macOS filesystems (APFS/HFS+) reject invalid UTF-8 byte sequences in
+    // filenames, unlike Linux, which allows arbitrary bytes.
+    fn dir_flag_scans_a_non_utf8_directory_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let parent = tempdir();
+        let mut name = b"songs-".to_vec();
+        name.push(0xFF);
+        let dir = parent.join(std::ffi::OsString::from_vec(name));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("song.bms"),
+            "#TITLE Non-UTF-8 Song\n#BPM 120\n#00111:01\n",
+        )
+        .unwrap();
+
+        let args = Args::parse_from([
+            std::ffi::OsString::from("tapline"),
+            std::ffi::OsString::from("--dir"),
+            dir.clone().into_os_string(),
+        ]);
+        assert_eq!(args.dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(select::SelectorState::default().scan(&dir).len(), 1);
     }
 
     /// Check fractional BPM and countdown boundaries, including signed zero.
@@ -393,6 +507,56 @@ mod tests {
         assert_eq!(chart.bpm, 155.0);
     }
 
+    #[test]
+    fn initial_scan_excludes_invalid_charts_and_falls_back_to_practice() {
+        let invalid_charts = [
+            (
+                "overflow.bms",
+                "#BPM 120\n#SCROLL01 1e308\n#SCROLL02 1\n#000SC:01\n#001SC:02\n#00211:0101\n",
+                "BMS scroll rate change overflows to a non-finite position",
+            ),
+            (
+                "layers.bmson",
+                r#"{
+                    "version": "1.0.0",
+                    "info": {"title": "Layers", "artist": "", "init_bpm": 120},
+                    "sound_channels": [
+                        {"name": "tap.wav", "notes": [{"x": 1, "y": 0, "l": 0}]},
+                        {"name": "hold.wav", "notes": [{"x": 1, "y": 0, "l": 240}]}
+                    ]
+                }"#,
+                "Layered notes have unequal lengths",
+            ),
+        ];
+        for (name, source, error) in invalid_charts {
+            let dir = tempfile::tempdir().unwrap();
+            let invalid = dir.path().join(name);
+            std::fs::write(&invalid, source).unwrap();
+            let mut args = base_args();
+            args.dir = Some(dir.path().to_path_buf());
+            let mut out = std::io::stdout();
+            assert!(matches!(
+                choose_chart(&mut out, &args).unwrap(),
+                ChartChoice::BuiltIn
+            ));
+
+            let valid = dir.path().join("valid.bms");
+            std::fs::write(&valid, "#TITLE Valid\n#BPM 120\n#00111:01\n").unwrap();
+            let mut entries = select::scan(dir.path());
+            assert_eq!(entries.len(), 1);
+            let entry = entries.pop().unwrap();
+            assert_eq!(entry.path, valid);
+            let chart = load_chart(&ChartChoice::Selected(Box::new(entry)), &args)
+                .unwrap()
+                .unwrap();
+            assert_eq!(chart.title, "Valid");
+
+            args.file = Some(invalid);
+            let direct = choose_chart(&mut out, &args).unwrap();
+            assert_eq!(load_chart(&direct, &args).err().unwrap().to_string(), error);
+        }
+    }
+
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -417,6 +581,7 @@ mod tests {
     struct EnvSnapshot {
         songs_dir: Option<std::ffi::OsString>,
         home: Option<std::ffi::OsString>,
+        user_profile: Option<std::ffi::OsString>,
         cwd: PathBuf,
     }
 
@@ -425,6 +590,7 @@ mod tests {
             Self {
                 songs_dir: std::env::var_os("TAPLINE_SONGS_DIR"),
                 home: std::env::var_os("HOME"),
+                user_profile: std::env::var_os("USERPROFILE"),
                 cwd: std::env::current_dir().unwrap(),
             }
         }
@@ -439,6 +605,10 @@ mod tests {
             match &self.home {
                 Some(v) => std::env::set_var("HOME", v),
                 None => std::env::remove_var("HOME"),
+            }
+            match &self.user_profile {
+                Some(v) => std::env::set_var("USERPROFILE", v),
+                None => std::env::remove_var("USERPROFILE"),
             }
             let _ = std::env::set_current_dir(&self.cwd);
         }
@@ -458,6 +628,51 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    // macOS filesystems (APFS/HFS+) reject invalid UTF-8 byte sequences in
+    // filenames, unlike Linux, which allows arbitrary bytes.
+    fn default_songs_dir_env_var_accepts_non_utf8_directory_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _snapshot = EnvSnapshot::capture();
+        let parent = tempdir();
+        let mut name = b"songs-".to_vec();
+        name.push(0xFF);
+        let dir = parent.join(std::ffi::OsString::from_vec(name));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("song.bms"),
+            "#TITLE Non-UTF-8 Song\n#BPM 120\n#00111:01\n",
+        )
+        .unwrap();
+
+        std::env::set_var("TAPLINE_SONGS_DIR", &dir);
+        let isolated = tempdir();
+        std::env::set_current_dir(&isolated).unwrap();
+
+        assert_eq!(default_songs_dir().as_deref(), Some(dir.as_path()));
+        assert_eq!(select::SelectorState::default().scan(&dir).len(), 1);
+    }
+
+    #[test]
+    fn default_songs_dir_env_var_is_ignored_when_pointing_at_a_regular_file() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _snapshot = EnvSnapshot::capture();
+        let file = tempdir().join("not-a-directory");
+        std::fs::write(&file, "placeholder").unwrap();
+        std::env::set_var("TAPLINE_SONGS_DIR", &file);
+        let isolated = tempdir();
+        std::env::set_current_dir(&isolated).unwrap();
+        std::env::remove_var("HOME");
+        std::env::remove_var("USERPROFILE");
+        assert!(
+            default_songs_dir().is_none(),
+            "env var pointing at a regular file should not survive"
+        );
+    }
+
+    #[test]
     fn default_songs_dir_env_var_is_ignored_when_missing_from_disk() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _snapshot = EnvSnapshot::capture();
@@ -468,6 +683,7 @@ mod tests {
         let isolated = tempdir();
         std::env::set_current_dir(&isolated).unwrap();
         std::env::remove_var("HOME");
+        std::env::remove_var("USERPROFILE");
         assert!(
             default_songs_dir().is_none(),
             "env var pointing at a missing dir should not survive"
@@ -527,11 +743,42 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn default_songs_dir_falls_back_to_windows_profile_without_home() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _snapshot = EnvSnapshot::capture();
+        let workspace = tempdir();
+        let profile = tempdir();
+        let songs = profile.join(".tapline").join("songs");
+        std::fs::create_dir_all(&songs).unwrap();
+        std::fs::write(
+            songs.join("song.bms"),
+            "#TITLE Profile Song\n#BPM 120\n#00111:01\n",
+        )
+        .unwrap();
+        std::env::remove_var("TAPLINE_SONGS_DIR");
+        std::env::remove_var("HOME");
+        std::env::set_var("USERPROFILE", &profile);
+        std::env::set_current_dir(&workspace).unwrap();
+
+        assert_eq!(default_songs_dir().as_deref(), Some(songs.as_path()));
+        assert_eq!(select::SelectorState::default().scan(&songs).len(), 1);
+
+        for candidate in ["tests/fixtures", "songs"] {
+            std::fs::create_dir_all(workspace.join(candidate)).unwrap();
+            assert_eq!(default_songs_dir().as_deref(), Some(Path::new(candidate)));
+        }
+        std::env::set_var("TAPLINE_SONGS_DIR", &profile);
+        assert_eq!(default_songs_dir().as_deref(), Some(profile.as_path()));
+    }
+
+    #[test]
     fn default_songs_dir_gives_up_when_nothing_matches() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _snapshot = EnvSnapshot::capture();
         std::env::remove_var("TAPLINE_SONGS_DIR");
         std::env::remove_var("HOME");
+        std::env::remove_var("USERPROFILE");
         let isolated = tempdir();
         std::env::set_current_dir(&isolated).unwrap();
         assert!(default_songs_dir().is_none());
@@ -626,7 +873,7 @@ mod session_tests {
         let snapshot = crate::chart_file::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, replacement).unwrap();
-        let (chart, identity) = session_from_bytes(&path, &snapshot, seed, 500.0).unwrap();
+        let (chart, identity) = session_from_bytes(&path, &snapshot, seed, 500.0, None).unwrap();
         let identity = identity.unwrap();
         assert_eq!(chart.title, "Original");
         assert_eq!(chart.bpm, 120.0);
@@ -657,29 +904,12 @@ mod session_tests {
     }
 
     #[test]
-    fn selected_random_seed_is_carried_to_the_loaded_session() {
+    fn direct_bms_load_has_a_random_seed() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.bms");
-        let meta = bms::read_meta_with_seed(&path, 42).unwrap();
         let args = Args::parse_from(["tapline"]);
-        let (chart, identity) = load_session(&ChartChoice::Selected(Box::new(meta)), &args)
+        let (_, identity) = load_session(&ChartChoice::File(path), &args)
             .unwrap()
             .unwrap();
-        let identity = identity.unwrap();
-        assert_eq!(identity.random_seed, Some(42));
-        assert_eq!(
-            identity.key,
-            crate::results::Identity::file(&path, None).unwrap().key
-        );
-        assert_eq!(
-            chart.notes.len(),
-            bms::load_with_seed(&path, args.countdown_ms, 42)
-                .unwrap()
-                .notes
-                .len()
-        );
-        let (_, explicit) = load_session(&ChartChoice::File(path), &args)
-            .unwrap()
-            .unwrap();
-        assert!(explicit.unwrap().random_seed.is_some());
+        assert!(identity.unwrap().random_seed.is_some());
     }
 }

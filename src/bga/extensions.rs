@@ -1,20 +1,38 @@
 use crate::chart::BgaLayer;
 use std::collections::HashMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Extensions {
     pub crops: HashMap<u32, Crop>,
     pub argb: HashMap<u32, [u8; 4]>,
     pub switches: HashMap<u32, Switch>,
     pub events: Vec<EffectEvent>,
     pub poor_mode: u8,
+    pub overlay_transparency: OverlayTransparency,
 }
 
+impl Extensions {
+    pub(crate) fn has_playable_switch(&self, id: u32) -> bool {
+        self.switches
+            .get(&id)
+            .is_some_and(|switch| switch.lane.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlayTransparency {
+    #[default]
+    BlackColorKey,
+    ImageAlpha,
+}
+
+#[derive(Clone, Copy)]
 pub struct Crop {
     pub image: u32,
     pub rect: [i32; 6],
 }
 
+#[derive(Clone)]
 pub struct Switch {
     pub frame_ms: u32,
     pub duration_ms: u32,
@@ -25,11 +43,13 @@ pub struct Switch {
     pub pattern: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
 pub struct EffectEvent {
     pub time_ms: f64,
     pub effect: Effect,
 }
 
+#[derive(Clone, Copy)]
 pub enum Effect {
     Opacity(BgaLayer, u8),
     Color(BgaLayer, u32),
@@ -62,14 +82,20 @@ impl SwitchPlayback {
     }
 
     pub fn press(&mut self, chart: &crate::chart::Chart, lane: usize, now: f64) {
-        let end = self.events.partition_point(|(time, _)| {
-            #[cfg(test)]
-            {
-                self.comparisons += 1;
-            }
-            *time <= now
-        });
-        let Some(index) = end.checked_sub(1) else {
+        let events = &self.events;
+        #[cfg(test)]
+        let comparisons = &mut self.comparisons;
+        let Some(index) = crate::search::latest_at_or_before(
+            events,
+            now,
+            |&(time, _)| time,
+            || {
+                #[cfg(test)]
+                {
+                    *comparisons += 1;
+                }
+            },
+        ) else {
             return;
         };
         let id = self.events[index].1;

@@ -42,6 +42,7 @@ fn help_flag_documents_every_public_flag() {
     for flag in [
         "--file",
         "--dir",
+        "--keymap",
         "--bpm",
         "--countdown-ms",
         "--built-in",
@@ -50,6 +51,7 @@ fn help_flag_documents_every_public_flag() {
         "--synth",
         "--auto-ks",
         "--audio-lead-ms",
+        "--modifier",
     ] {
         assert!(
             stdout.contains(flag),
@@ -58,6 +60,27 @@ fn help_flag_documents_every_public_flag() {
             stdout
         );
     }
+}
+
+#[test]
+fn help_explains_the_test_tone_audio_exception() {
+    let (code, stdout, _) = run_with(&["--help"]);
+    assert_eq!(code, 0);
+    let help = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("--no-audio Disable gameplay audio and selector previews"));
+    assert!(help.contains("Uses its own audio path even with --no-audio"));
+}
+
+#[test]
+fn help_explains_the_automatic_synth_fallback() {
+    let (code, stdout, _) = run_with(&["--help"]);
+    assert_eq!(code, 0);
+    let synth_help = stdout.split_once("--synth").unwrap().1;
+    let synth_help = synth_help.split_once("--auto-ks").unwrap().0;
+    let synth_help = synth_help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        synth_help.contains("Used automatically only when no chart samples decode, including BGM")
+    );
 }
 
 #[test]
@@ -80,7 +103,7 @@ fn unknown_flag_fails_with_a_helpful_stderr() {
 
 // `--built-in` spawns the game loop and, on any platform where crossterm's
 // raw-mode setup does succeed without a PTY (Windows Actions runners are
-// one), it blocks in the result screen's `press any key to exit` loop. The
+// one), it blocks in the result screen's `R: retry / other: exit` loop. The
 // Linux/macOS runners fail at raw-mode setup and exit fast, but Windows
 // would hang indefinitely, so we don't spawn the interactive path here.
 
@@ -182,4 +205,62 @@ fn overflowing_built_in_timing_is_rejected_before_terminal_setup() {
         assert!(!stderr.contains("panicked"), "{stderr}");
         assert!(!stderr.contains('\x1b'), "terminal escape: {stderr:?}");
     });
+}
+
+#[test]
+fn invalid_keymap_is_reported_before_entering_the_terminal() {
+    let (code, stdout, stderr) = run_with(&[
+        "--built-in",
+        "--keymap",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("Invalid keymap"), "{stderr}");
+    assert!(stderr.contains("Cargo.toml"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn keymap_fifo_without_a_writer_is_rejected_before_entering_the_terminal() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("tapline-keymap-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("keys.json");
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+    let mut child = Command::new(tapline_bin())
+        .args(["--built-in", "--keymap"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let timed_out = loop {
+        if child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!timed_out, "tapline blocked reading the keymap FIFO");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        stderr.contains(&format!("Cannot read keymap {}", path.display())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not a regular file"), "{stderr}");
 }

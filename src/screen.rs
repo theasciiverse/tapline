@@ -13,24 +13,24 @@ pub struct Screen {
     rows: u16,
     front: Vec<Cell>,
     back: Vec<Cell>,
+    touched: Vec<usize>,
+    queued: Vec<bool>, // Membership in touched, indexed by cell.
+    redraw: bool,
     cursor: (u16, u16),
     style: Style,
     pending: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Cell {
     ch: char,
+    marks: String,
     style: Style,
 }
 
 const BLANK: Cell = Cell {
     ch: ' ',
-    style: Style::DEFAULT,
-};
-/// Never matches drawn content, forcing a cell to be re-sent.
-const UNKNOWN: Cell = Cell {
-    ch: '\u{FFFF}',
+    marks: String::new(),
     style: Style::DEFAULT,
 };
 /// Right half of a double-width character.
@@ -43,6 +43,9 @@ impl Screen {
             rows: 0,
             front: Vec::new(),
             back: Vec::new(),
+            touched: Vec::new(),
+            queued: Vec::new(),
+            redraw: false,
             cursor: (0, 0),
             style: Style::DEFAULT,
             pending: Vec::new(),
@@ -56,55 +59,103 @@ impl Screen {
         }
         let len = cols as usize * rows as usize;
         (self.cols, self.rows) = (cols, rows);
-        self.front = vec![UNKNOWN; len];
+        self.front = vec![BLANK; len];
         self.back = vec![BLANK; len];
+        self.touched.clear();
+        self.queued = vec![false; len];
+        self.invalidate();
     }
 
     /// Forgets what the terminal shows, e.g. after it was cleared directly.
     pub fn invalidate(&mut self) {
-        self.front.fill(UNKNOWN);
+        self.redraw = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_touched_cells(&self) -> bool {
+        !self.touched.is_empty()
     }
 
     /// Writes the cells that differ from the last presented frame.
     pub fn present(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let mut buf = String::from("\x1b[?2026h");
-        let mut pen = Pen::default();
-        (0..self.back.len()).for_each(|i| self.emit_cell(i, &mut pen, &mut buf));
-        buf.push_str("\x1b[0m\x1b[?2026l");
-        self.front.clone_from(&self.back);
-        out.write_all(buf.as_bytes())?;
-        out.flush()
+        let diff = self.build_diff();
+        if diff.is_empty() {
+            return Ok(());
+        }
+        let result = out.write_all(diff.as_bytes()).and_then(|()| out.flush());
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
     }
 
-    fn emit_cell(&self, i: usize, pen: &mut Pen, buf: &mut String) {
-        let cell = self.back[i];
-        if cell == self.front[i] || cell.ch == CONTINUATION {
-            return;
+    fn build_diff(&mut self) -> String {
+        let mut buf = String::new();
+        let mut pen = Pen::default();
+        let redraw = std::mem::take(&mut self.redraw);
+        let full_len = if redraw { self.back.len() } else { 0 };
+        // Emit in terminal order so adjacent cells share cursor moves.
+        self.touched.sort_unstable();
+        for i in (0..full_len).chain(self.touched.iter().copied().filter(|_| !redraw)) {
+            let cell = &self.back[i];
+            let front = &mut self.front[i];
+            if redraw || cell != front {
+                if cell.ch != CONTINUATION {
+                    let cols = usize::from(self.cols);
+                    pen.draw(((i % cols) as u16, (i / cols) as u16), cell, &mut buf);
+                }
+                front.clone_from(cell);
+            }
         }
-        let pos = (
-            (i % self.cols as usize) as u16,
-            (i / self.cols as usize) as u16,
-        );
-        pen.draw(pos, cell, buf);
+        for i in self.touched.drain(..) {
+            self.queued[i] = false;
+        }
+        if !buf.is_empty() {
+            buf.push_str("\x1b[0m\x1b[?2026l");
+        }
+        buf
+    }
+
+    fn touch(&mut self, i: usize) {
+        if !self.redraw && !self.queued[i] {
+            self.queued[i] = true;
+            self.touched.push(i);
+        }
     }
 
     fn put(&mut self, ch: char) {
-        let width = ch.width().unwrap_or(0) as u16;
+        let Some(width) = ch.width() else {
+            return;
+        };
+        let width = width as u16;
         let (x, y) = self.cursor;
-        if width == 0 || y >= self.rows || x + width > self.cols {
+        if width == 0 {
+            self.append_mark(x, y, ch);
+            return;
+        }
+        if y >= self.rows || width > self.cols.saturating_sub(x) {
             self.cursor.0 = x.saturating_add(width);
             return;
         }
         self.detach_wide(x, y);
         self.detach_wide(x + width - 1, y);
         let style = self.style;
-        self.set(x, y, Cell { ch, style });
+        self.set(
+            x,
+            y,
+            Cell {
+                ch,
+                marks: String::new(),
+                style,
+            },
+        );
         if width == 2 {
             self.set(
                 x + 1,
                 y,
                 Cell {
                     ch: CONTINUATION,
+                    marks: String::new(),
                     style,
                 },
             );
@@ -112,11 +163,20 @@ impl Screen {
         self.cursor.0 = x + width;
     }
 
+    fn append_mark(&mut self, x: u16, y: u16, mark: char) {
+        let Some(i) = x.checked_sub(1).and_then(|prev| self.index(prev, y)) else {
+            return;
+        };
+        let base = i - usize::from(self.back[i].ch == CONTINUATION);
+        self.back[base].marks.push(mark);
+        self.touch(base);
+    }
+
     /// Blanks the other half of a wide character about to be overwritten.
     fn detach_wide(&mut self, x: u16, y: u16) {
-        let partner = match self.cell(x, y).ch {
+        let partner = match self.char_at(x, y) {
             CONTINUATION => x.checked_sub(1),
-            _ if self.cell(x + 1, y).ch == CONTINUATION => Some(x + 1),
+            _ if self.char_at(x + 1, y) == CONTINUATION => Some(x + 1),
             _ => None,
         };
         if let Some(px) = partner {
@@ -124,13 +184,14 @@ impl Screen {
         }
     }
 
-    fn cell(&self, x: u16, y: u16) -> Cell {
-        self.index(x, y).map_or(BLANK, |i| self.back[i])
+    fn char_at(&self, x: u16, y: u16) -> char {
+        self.index(x, y).map_or(BLANK.ch, |i| self.back[i].ch)
     }
 
     fn set(&mut self, x: u16, y: u16, cell: Cell) {
         if let Some(i) = self.index(x, y) {
             self.back[i] = cell;
+            self.touch(i);
         }
     }
 
@@ -140,11 +201,22 @@ impl Screen {
 
     fn clear_row(&mut self, y: u16, from: u16) {
         self.detach_wide(from, y);
-        (from..self.cols).for_each(|x| self.set(x, y, BLANK));
+        if let Some(start) = self.index(from, y) {
+            self.clear_cells(start..start + usize::from(self.cols - from));
+        }
     }
 
     fn clear_all(&mut self) {
-        self.back.fill(BLANK);
+        self.clear_cells(0..self.back.len());
+    }
+
+    fn clear_cells(&mut self, cells: std::ops::Range<usize>) {
+        for i in cells {
+            if self.back[i] != BLANK {
+                self.back[i] = BLANK;
+                self.touch(i);
+            }
+        }
     }
 }
 
@@ -175,7 +247,10 @@ struct Pen {
 }
 
 impl Pen {
-    fn draw(&mut self, (x, y): (u16, u16), cell: Cell, buf: &mut String) {
+    fn draw(&mut self, (x, y): (u16, u16), cell: &Cell, buf: &mut String) {
+        if self.cursor.is_none() {
+            buf.push_str("\x1b[?2026h");
+        }
         if self.cursor != Some((x, y)) {
             buf.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
         }
@@ -184,6 +259,7 @@ impl Pen {
             self.style = Some(cell.style);
         }
         buf.push(cell.ch);
+        buf.push_str(&cell.marks);
         self.cursor = Some((x + cell.ch.width().unwrap_or(1) as u16, y));
     }
 }

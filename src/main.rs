@@ -6,6 +6,7 @@ use std::io::{stdout, Stdout};
 use std::process::ExitCode;
 use std::time::Duration;
 use tapline::cli::Args;
+use tapline::render::ResultDestination;
 use tapline::{audio, cli, runtime};
 
 fn main() -> ExitCode {
@@ -32,16 +33,19 @@ fn run_app() -> Result<()> {
     if args.test_tone {
         return run_test_tone();
     }
-    terminal::with_alt_screen(&mut stdout(), |out| run(out, &args))
+    let keymap = cli::Keymap::load(args.keymap.as_deref())?;
+    terminal::with_alt_screen(&mut stdout(), |out| run(out, &args, &keymap))
 }
 
-fn run(out: &mut Stdout, args: &Args) -> Result<()> {
-    let mut selector = tapline::select::SelectorState::default();
+fn run(out: &mut Stdout, args: &Args, keymap: &cli::Keymap) -> Result<()> {
     run_session(
         out,
         args,
-        |out, args| cli::choose_chart_with_selector(out, args, &mut selector),
-        runtime::play_chart,
+        keymap,
+        cli::choose_chart_with_selector,
+        |out, args, _, playback, identity, destination, selector| {
+            playback.play_attempt(out, args, identity, destination, selector.records_mut())
+        },
         terminal::show_load_error,
     )
 }
@@ -49,35 +53,66 @@ fn run(out: &mut Stdout, args: &Args) -> Result<()> {
 fn run_session(
     out: &mut Stdout,
     args: &Args,
-    mut choose: impl FnMut(&mut Stdout, &Args) -> Result<cli::ChartChoice>,
+    keymap: &cli::Keymap,
+    mut choose: impl FnMut(
+        &mut Stdout,
+        &Args,
+        &mut tapline::select::SelectorState,
+    ) -> Result<cli::ChartChoice>,
     mut play: impl FnMut(
         &mut Stdout,
         &Args,
-        tapline::chart::Chart,
-        Option<tapline::results::Identity>,
-    ) -> Result<()>,
+        &tapline::chart::Chart,
+        &mut runtime::ChartPlayback<'_>,
+        Option<&tapline::results::Identity>,
+        ResultDestination,
+        &mut tapline::select::SelectorState,
+    ) -> Result<runtime::ResultAction>,
     mut report_error: impl FnMut(&mut Stdout, &anyhow::Error) -> Result<()>,
 ) -> Result<()> {
+    let mut selector = tapline::select::SelectorState::default();
     loop {
-        let choice = choose(out, args)?;
-        let (chart, identity) = match cli::load_session(&choice, args) {
+        let choice = choose(out, args, &mut selector)?;
+        let destination = match choice {
+            cli::ChartChoice::Selected(_) => ResultDestination::Selector,
+            _ => ResultDestination::Exit,
+        };
+        let (mut chart, identity) = match cli::load_session(&choice, args) {
             Ok(Some(chart)) => chart,
             Ok(None) => return Ok(()),
-            Err(error) if matches!(choice, cli::ChartChoice::Selected(_)) => {
-                report_error(out, &error)?;
+            Err(error) => {
+                let cli::ChartChoice::Selected(entry) = &choice else {
+                    return Err(error);
+                };
+                selector.refresh_changed_chart(&entry.path);
+                if !error.is::<cli::ChartRevisionChanged>() {
+                    report_error(out, &error)?;
+                }
                 continue;
             }
-            Err(error) => return Err(error),
         };
-        play(out, args, chart, identity)?;
-        if !matches!(choice, cli::ChartChoice::Selected(_)) {
+        keymap.apply(&mut chart);
+        let mut playback = runtime::ChartPlayback::new(&chart, args.no_audio);
+        while play(
+            out,
+            args,
+            &chart,
+            &mut playback,
+            identity.as_ref(),
+            destination,
+            &mut selector,
+        )? == runtime::ResultAction::Retry
+        {}
+
+        if destination == ResultDestination::Exit {
             return Ok(());
         }
+        selector.reopen();
     }
 }
 
 fn run_test_tone() -> Result<()> {
-    let bank = audio::SampleBank::new(&Default::default());
+    let bank = audio::SampleBank::new(&std::collections::HashMap::<u32, std::path::PathBuf>::new());
     if !bank.enabled {
         eprintln!("audio backend unavailable");
         std::process::exit(1);
